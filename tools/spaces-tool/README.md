@@ -33,9 +33,9 @@ Lists displays, every Space on each display (including inactive Spaces), and eve
 
 - **`list`**: `-d, --display <target>`, `-s, --space <target>`, `--no-windows`, `--all-windows`
 - **`current`**: `-d, --display <target>`
-- **`windows`**: `-d, --display <target>`, `-s, --space <target>`, `-a, --app <pattern>`, `--title <pattern>`, `--regex`, `--onscreen`, `--all-windows`
+- **`windows`**: `-d, --display <target>`, `-s, --space <target>`, `-a, --app <pattern|current>`, `--title <pattern>`, `--regex`, `--onscreen`, `--all-windows`
 - **`switch`**: `-d, --display <target>`, `-t, --timeout <sec>` (default `3.0`), `-n, --dry-run`
-- **`move`**: `-a, --app <pattern>` (batch all windows of matching app), `--title <pattern>`, `--all`, `--regex`, `--from-space <space>`, `-d, --display <target>`, `-p, --position <fit|center|keep|maximize>`, `--raise`, `-s, --space <space>` (then no positional `<display>`, `--position`, or `--raise`), `--follow` (with `--space`), `-t, --timeout <sec>`, `-n, --dry-run`
+- **`move`**: `-a, --app <pattern|current>` (batch all windows of matching app, or `current` for the frontmost app), `--title <pattern>`, `--all`, `--regex`, `--from-space <space>`, `-d, --display <target>`, `-p, --position <fit|center|keep|maximize>`, `--raise`, `-s, --space <space>` (then no positional `<display>`, `--position`, or `--raise`), `--follow` (with `--space`), `-t, --timeout <sec>`, `-n, --dry-run`
   - **Pattern & group selectors**: `*`, `all`, globs (`Term*`, `*Chrome*`, `?`), regex (`re:^Term`, `/Safari|Firefox/`, or `--regex`), `--app <pattern>`, `--all`, and `--from-space <space>` trigger batch mode (ineligible fullscreen/All-Desktops windows are skipped and reported in `skipped[]`).
 - **`open`**: `-s, --space <target>`, `-d, --display <target>`, `-b, --bundle <id>`, `--new`, `-g, --background`, `-w, --wait`, `-e, --env KEY=VAL`, `--args ...` / `-- <args...>`, `-t, --timeout <sec>`, `-n, --dry-run`
 - **`watch`**: `-d, --display <target>`
@@ -111,9 +111,24 @@ spaces-tool switch back
 spaces-tool move Safari "LG" --position maximize --raise
 spaces-tool move front --space 3
 spaces-tool move front --space next --follow
-spaces-tool move "*" --space current
+spaces-tool move --app current --space 3 --follow    # move all windows of frontmost app & follow
+spaces-tool move "*" --space current                 # gather ALL desktop windows onto current Space
 spaces-tool move --app Terminal --space 2
-spaces-tool move --from-space 2 --space 1
+spaces-tool move --from-space 1 --space 3
 spaces-tool open "https://github.com" --space 3
 spaces-tool watch -j
+
+# Cross-tool choreography (spaces-tool + window-tool):
+# Move all windows of the currently focused app to Space 3, follow, preserve focus, and tile!
+WID="$(window-tool front -j | jq -r '.window.wid')" && \
+  spaces-tool move --app current --space 3 --follow && window-tool focus "$WID"
+
+# Same + arrange first 4 windows in a 2x2 grid (or swap 'grid --limit 4' for 'tri-column --limit 3')
+WID="$(window-tool front -j | jq -r '.window.wid')" && \
+  spaces-tool move --app current --space 3 --follow && \
+  window-tool focus "$WID" && window-tool tile --app current grid --limit 4 --gap 8 --raise --keep-focus
+
+# Switch to Space 3, pull everything from Space 1, and auto-grid Safari + Firefox + a specific wid
+spaces-tool switch 3 && spaces-tool move --from-space 1 --space 3 && \
+  window-tool tile --app Safari --app Firefox --window 123 --gap 0
 ```

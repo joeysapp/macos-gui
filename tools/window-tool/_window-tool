@@ -83,8 +83,16 @@ _window-tool_presets() {
         'right-third:Right third of visible frame'
         'left-two-thirds:Left two-thirds of visible frame'
         'right-two-thirds:Right two-thirds of visible frame'
+        'grid:Dynamic auto-balanced grid for all matched onscreen windows'
+        'grid\:2x2:Dynamic 2x2 grid (rows x cols)'
+        'grid\:2x3:Dynamic 2x3 grid (rows x cols)'
+        'columns:Dynamic equal vertical columns'
+        'tri-column:Dynamic 3-column layout (cols\:3)'
+        'rows:Dynamic equal horizontal rows'
+        'main-left:Master window left half, remaining stacked right'
+        'main-right:Master window right half, remaining stacked left'
     )
-    _describe -t presets 'tile preset' presets
+    _describe -t presets 'tile preset or dynamic layout' presets
 }
 
 _window-tool_displays() {
@@ -229,13 +237,22 @@ _window-tool() {
                         '2:size:(1280x800 1440x900 1024x768 80%x80% 50%x100%)' && ret=0
                     ;;
                 tile)
-                    _arguments $global_opts $tx_opts $batch_opts \
+                    _arguments $global_opts $tx_opts \
+                        '*'{-a,--app}'[Repeatable (ordered): target windows of matching app(s) or current]:app:_window-tool_apps' \
+                        '*'{-w,--window}'[Repeatable (ordered): include specific wid, front, or pattern]:window:_window-tool_targets' \
+                        '--all[Tile all matching windows]' \
+                        '--regex[Treat patterns as regular expressions]' \
                         '--title[Narrow window match by title (string, glob, or regex)]:pattern:' \
+                        '(--limit --max)'{--limit,--max}'[Tile only first N matched windows]:count:(2 3 4 6)' \
+                        '--onscreen[Restrict static presets to onscreen windows]' \
+                        '--include-offscreen[Include offscreen windows in dynamic layouts]' \
                         '(-d --display)'{-d,--display}'[Display to tile onto]:display:_window-tool_displays' \
                         '--gap[Outer and split padding in points]:points:(0 4 8 12 16)' \
                         '--raise[Raise window(s) after tiling]' \
-                        '1:window or preset:_window-tool_targets' \
-                        '2:preset:_window-tool_presets' && ret=0
+                        '--keep-focus[Restore focus to originally focused window after tiling]' \
+                        '--focused-first[Place currently focused window in slot 0]' \
+                        '1::window or layout:_window-tool_presets' \
+                        '2::preset or layout:_window-tool_presets' && ret=0
                     ;;
                 watch)
                     _arguments $global_opts \

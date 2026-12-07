@@ -858,6 +858,11 @@ func isAllKeyword(_ s: String) -> Bool {
     return t == "*" || t == "{*}" || t == "all"
 }
 
+func isCurrentAppKeyword(_ s: String) -> Bool {
+    let t = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return t == "current" || t == "front" || t == "focused" || t == "frontmost"
+}
+
 func isBatchQuery(_ query: String?, forceRegex: Bool) -> Bool {
     guard let q = query else { return false }
     if isAllKeyword(q) { return true }
@@ -870,7 +875,7 @@ func resolveRunningApp(_ query: String) -> NSRunningApplication {
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
     let lower = q.lowercased()
 
-    if lower == "front" || lower == "focused" || lower == "frontmost" {
+    if lower == "current" || lower == "front" || lower == "focused" || lower == "frontmost" {
         guard let front = NSWorkspace.shared.frontmostApplication else {
             fail("no frontmost application found", code: ExitCode.failed)
         }
@@ -930,7 +935,7 @@ func resolveAppsBatch(query: String?, appFilter: String?, forceRegex: Bool) -> [
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if !forceRegex && isAllKeyword(trimmed) { return list }
         let lower = trimmed.lowercased()
-        if !forceRegex && (lower == "front" || lower == "focused" || lower == "frontmost") {
+        if !forceRegex && isCurrentAppKeyword(lower) {
             return NSWorkspace.shared.frontmostApplication.map { [$0] } ?? []
         }
         if !forceRegex, let pid = Int32(trimmed) {
@@ -974,7 +979,7 @@ func resolveWindow(_ query: String, titleFilter: String?, forceRegex: Bool = fal
         candidates = candidates.filter { tm.matches($0.title) }
     }
 
-    if !forceRegex && (lower == "front" || lower == "focused" || lower == "frontmost") {
+    if !forceRegex && isCurrentAppKeyword(lower) {
         if axTrusted(), let frontApp = NSWorkspace.shared.frontmostApplication,
            let axFocused = axFocusedWindowForPID(frontApp.processIdentifier),
            let axWid = AXBridge.shared.windowID(for: axFocused),
@@ -1017,23 +1022,29 @@ func resolveWindow(_ query: String, titleFilter: String?, forceRegex: Bool = fal
     fail("no window matching '\(query)' found. Run '\(TOOL_NAME) list' to list available windows.", code: ExitCode.failed)
 }
 
+func filterWindowsByApp(_ af: String, in list: [WindowEntry], forceRegex: Bool) -> [WindowEntry] {
+    if !forceRegex && isCurrentAppKeyword(af) {
+        if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            let byPID = list.filter { $0.pid == frontPID }
+            if !byPID.isEmpty { return byPID }
+        }
+        return list.filter { $0.isFrontmostApp }
+    }
+    let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
+    if !am.isExplicitPattern {
+        let exact = list.filter { am.matchesExact($0.app) }
+        if !exact.isEmpty { return exact }
+    }
+    return list.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
+}
+
 func resolveWindowsBatch(query: String?, appFilter: String?, titleFilter: String?,
                          forceRegex: Bool) -> ([WindowEntry], [DisplayInfo]) {
     let (allWins, displays) = collectWindows(includeAll: false)
     var candidates = allWins
 
     if let af = appFilter, !af.isEmpty {
-        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
-        if !am.isExplicitPattern {
-            let exact = candidates.filter { am.matchesExact($0.app) }
-            if !exact.isEmpty {
-                candidates = exact
-            } else {
-                candidates = candidates.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
-            }
-        } else {
-            candidates = candidates.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
-        }
+        candidates = filterWindowsByApp(af, in: candidates, forceRegex: forceRegex)
     }
     if let tf = titleFilter, !tf.isEmpty {
         let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
@@ -1042,7 +1053,7 @@ func resolveWindowsBatch(query: String?, appFilter: String?, titleFilter: String
     if let q = query, !q.isEmpty, !(!forceRegex && isAllKeyword(q)) {
         let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
-        if !forceRegex && (lower == "front" || lower == "focused" || lower == "frontmost") {
+        if !forceRegex && isCurrentAppKeyword(lower) {
             if let front = candidates.first(where: { $0.onscreen && $0.isFrontmostApp })
                 ?? candidates.first(where: { $0.onscreen }) {
                 return ([front], displays)
@@ -1103,6 +1114,138 @@ let tilePresetAliases: [String: String] = [
 
 func canonicalTilePreset(_ raw: String) -> String? {
     tilePresetAliases[raw.trimmingCharacters(in: .whitespaces).lowercased()]
+}
+
+enum DynamicTileLayout {
+    case gridAuto
+    case gridFixed(rows: Int, cols: Int)
+    case columnsAuto
+    case columnsFixed(Int)
+    case rowsAuto
+    case rowsFixed(Int)
+    case mainLeft
+    case mainRight
+
+    var canonicalName: String {
+        switch self {
+        case .gridAuto: return "grid"
+        case .gridFixed(let r, let c): return "grid:\(r)x\(c)"
+        case .columnsAuto: return "columns"
+        case .columnsFixed(let c): return c == 3 ? "tri-column" : "cols:\(c)"
+        case .rowsAuto: return "rows"
+        case .rowsFixed(let r): return "rows:\(r)"
+        case .mainLeft: return "main-left"
+        case .mainRight: return "main-right"
+        }
+    }
+}
+
+func parseDynamicTileLayout(_ raw: String) -> DynamicTileLayout? {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch s {
+    case "grid", "auto":
+        return .gridAuto
+    case "columns", "cols", "hsplit":
+        return .columnsAuto
+    case "tri-column", "tricolumn", "3col", "3-col", "thirds":
+        return .columnsFixed(3)
+    case "rows", "vsplit":
+        return .rowsAuto
+    case "main-left", "master-left":
+        return .mainLeft
+    case "main-right", "master-right":
+        return .mainRight
+    default:
+        break
+    }
+    if s.hasPrefix("grid:") {
+        let dims = s.dropFirst(5).split(separator: "x")
+        if dims.count == 2, let r = Int(dims[0]), let c = Int(dims[1]), r >= 1, r <= 16, c >= 1, c <= 16 {
+            return .gridFixed(rows: r, cols: c)
+        }
+    }
+    if s.hasPrefix("cols:") || s.hasPrefix("columns:") {
+        let val = s.hasPrefix("cols:") ? s.dropFirst(5) : s.dropFirst(8)
+        if let c = Int(val), c >= 1, c <= 16 { return .columnsFixed(c) }
+    }
+    if s.hasPrefix("rows:") {
+        if let r = Int(s.dropFirst(5)), r >= 1, r <= 16 { return .rowsFixed(r) }
+    }
+    return nil
+}
+
+func computeDynamicTileRects(layout: DynamicTileLayout, count n: Int, visibleFrame vf: RectBox, gap: Double) -> (rects: [RectBox], rows: Int, cols: Int) {
+    guard n > 0 else { return ([], 0, 0) }
+    let g = max(0.0, gap)
+    let innerX = vf.x + g
+    let innerY = vf.y + g
+    let innerW = max(100.0, vf.width - 2.0 * g)
+    let innerH = max(100.0, vf.height - 2.0 * g)
+
+    func gridRects(rows: Int, cols: Int, stretchLastRow: Bool) -> [RectBox] {
+        let r = max(1, rows)
+        let c = max(1, cols)
+        let cellH = floor((innerH - Double(r - 1) * g) / Double(r))
+        var out: [RectBox] = []
+        out.reserveCapacity(n)
+        for idx in 0..<n {
+            let slot = idx % (r * c)
+            let row = slot / c
+            let col = slot % c
+            let isLastRow = (row == r - 1)
+            let itemsInRow: Int
+            if stretchLastRow && isLastRow && n <= r * c {
+                let rem = n - row * c
+                itemsInRow = max(1, min(c, rem))
+            } else {
+                itemsInRow = c
+            }
+            let rowCellW = floor((innerW - Double(itemsInRow - 1) * g) / Double(itemsInRow))
+            let x = innerX + Double(col) * (rowCellW + g)
+            let y = innerY + Double(row) * (cellH + g)
+            let w = (col == itemsInRow - 1) ? max(100.0, innerX + innerW - x) : rowCellW
+            let h = (row == r - 1) ? max(100.0, innerY + innerH - y) : cellH
+            out.append(RectBox(x: round(x), y: round(y), width: round(w), height: round(h)))
+        }
+        return out
+    }
+
+    switch layout {
+    case .gridAuto:
+        let cols = max(1, Int(ceil(sqrt(Double(n)))))
+        let rows = max(1, Int(ceil(Double(n) / Double(cols))))
+        return (gridRects(rows: rows, cols: cols, stretchLastRow: true), rows, cols)
+    case .gridFixed(let r, let c):
+        return (gridRects(rows: r, cols: c, stretchLastRow: false), r, c)
+    case .columnsAuto:
+        return (gridRects(rows: 1, cols: n, stretchLastRow: false), 1, n)
+    case .columnsFixed(let c):
+        let rows = max(1, Int(ceil(Double(n) / Double(c))))
+        return (gridRects(rows: rows, cols: c, stretchLastRow: true), rows, c)
+    case .rowsAuto:
+        return (gridRects(rows: n, cols: 1, stretchLastRow: false), n, 1)
+    case .rowsFixed(let r):
+        let cols = max(1, Int(ceil(Double(n) / Double(r))))
+        return (gridRects(rows: r, cols: cols, stretchLastRow: false), r, cols)
+    case .mainLeft, .mainRight:
+        if n == 1 {
+            return ([RectBox(x: round(innerX), y: round(innerY), width: round(innerW), height: round(innerH))], 1, 1)
+        }
+        let mainW = floor((innerW - g) * 0.5)
+        let sideW = max(100.0, innerW - mainW - g)
+        let stackCount = n - 1
+        let stackH = floor((innerH - Double(stackCount - 1) * g) / Double(stackCount))
+        let isLeft = { if case .mainLeft = layout { return true }; return false }()
+        let mainX = isLeft ? innerX : (innerX + sideW + g)
+        let sideX = isLeft ? (innerX + mainW + g) : innerX
+        var out: [RectBox] = [RectBox(x: round(mainX), y: round(innerY), width: round(mainW), height: round(innerH))]
+        for k in 0..<stackCount {
+            let y = innerY + Double(k) * (stackH + g)
+            let h = (k == stackCount - 1) ? max(100.0, innerY + innerH - y) : stackH
+            out.append(RectBox(x: round(sideX), y: round(y), width: round(sideW), height: round(h)))
+        }
+        return (out, stackCount, 2)
+    }
 }
 
 func computeTileBounds(preset: String, visibleFrame vf: RectBox, current: RectBox, gap: Double) -> RectBox {
@@ -1233,9 +1376,13 @@ func cmdRunning(_ args: [String]) {
         apps = apps.filter(\.hidden)
     }
     if let af = appFilter {
-        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
-        apps = apps.filter {
-            am.matches($0.name) || ($0.bundleId.map { am.matches($0) } ?? false)
+        if !forceRegex && isCurrentAppKeyword(af) {
+            apps = apps.filter(\.frontmost)
+        } else {
+            let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
+            apps = apps.filter {
+                am.matches($0.name) || ($0.bundleId.map { am.matches($0) } ?? false)
+            }
         }
     }
 
@@ -1312,8 +1459,7 @@ func cmdList(_ args: [String]) {
         wins = wins.filter { $0.displayUUID == d.uuid }
     }
     if let af = appFilter {
-        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
-        wins = wins.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
+        wins = filterWindowsByApp(af, in: wins, forceRegex: forceRegex)
     }
     if let tf = titleFilter {
         let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
@@ -3065,15 +3211,101 @@ func cmdResize(_ args: [String]) {
     }
 }
 
+enum TileSelector {
+    case app(String)
+    case window(String)
+}
+
+func resolveOrderedTileWindows(selectors: [TileSelector], positionalQuery: String?, titleFilter: String?,
+                               selectAll: Bool, forceRegex: Bool,
+                               onscreenOnly: Bool) -> ([WindowEntry], [DisplayInfo]) {
+    let (allWins, displays) = collectWindows(includeAll: false)
+    var base = allWins
+    if let tf = titleFilter, !tf.isEmpty {
+        let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
+        base = base.filter { tm.matches($0.title) }
+    }
+
+    var collected: [WindowEntry] = []
+    var seen: Set<UInt32> = []
+    func appendUnique(_ list: [WindowEntry], respectOnscreen: Bool) {
+        for w in list {
+            if respectOnscreen && onscreenOnly && (!w.onscreen || w.minimized == true) { continue }
+            if seen.insert(w.wid).inserted { collected.append(w) }
+        }
+    }
+
+    if !selectors.isEmpty {
+        for sel in selectors {
+            switch sel {
+            case .app(let af):
+                let hits = filterWindowsByApp(af, in: base, forceRegex: forceRegex)
+                appendUnique(hits, respectOnscreen: true)
+            case .window(let wq):
+                let trimmed = wq.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = trimmed.lowercased()
+                if !forceRegex && isCurrentAppKeyword(lower) {
+                    if let front = base.first(where: { $0.onscreen && $0.isFrontmostApp }) ?? base.first(where: { $0.onscreen }) {
+                        appendUnique([front], respectOnscreen: false)
+                    }
+                } else if !forceRegex, let wid = UInt32(trimmed) {
+                    if let w = base.first(where: { $0.wid == wid }) {
+                        appendUnique([w], respectOnscreen: false)
+                    } else {
+                        let (fullWins, _) = collectWindows(includeAll: true)
+                        if let w = fullWins.first(where: { $0.wid == wid }) {
+                            appendUnique([w], respectOnscreen: false)
+                        }
+                    }
+                } else {
+                    let qm = StringMatcher.compile(trimmed, forceRegex: forceRegex, stripAppSuffix: true)
+                    let hits = base.filter {
+                        qm.matches($0.app) || ($0.bundleId.map { qm.matches($0) } ?? false) || qm.matches($0.title)
+                    }
+                    appendUnique(hits, respectOnscreen: true)
+                }
+            }
+        }
+    }
+
+    if selectAll || (selectors.isEmpty && positionalQuery == nil) {
+        appendUnique(base, respectOnscreen: true)
+    } else if let pq = positionalQuery, !pq.isEmpty {
+        if !forceRegex && isAllKeyword(pq) {
+            appendUnique(base, respectOnscreen: true)
+        } else {
+            let (batch, _) = resolveWindowsBatch(query: pq, appFilter: nil, titleFilter: titleFilter, forceRegex: forceRegex)
+            appendUnique(batch, respectOnscreen: true)
+        }
+    }
+
+    return (collected, displays)
+}
+
+func currentFocusedWindowEntry(in wins: [WindowEntry]) -> WindowEntry? {
+    if axTrusted(), let frontApp = NSWorkspace.shared.frontmostApplication,
+       let axFocused = axFocusedWindowForPID(frontApp.processIdentifier),
+       let axWid = AXBridge.shared.windowID(for: axFocused),
+       let match = wins.first(where: { $0.wid == axWid }) {
+        return match
+    }
+    return wins.first(where: { $0.onscreen && $0.isFrontmostApp })
+}
+
 func cmdTile(_ args: [String]) {
     helpTopic = "tile"
-    var appFilter: String? = nil
+    var selectors: [TileSelector] = []
     var titleFilter: String? = nil
     var selectAll = false
     var forceRegex = false
     var displayQuery: String? = nil
     var gap = 0.0
+    var limitCount: Int? = nil
+    var explicitOnscreen = false
+    var includeOffscreen = false
     var raiseWin = false
+    var keepFocus = false
+    var focusedFirst = false
     var timeout = 3.0
     var dryRun = false
     var positional: [String] = []
@@ -3085,7 +3317,11 @@ func cmdTile(_ args: [String]) {
         case "-a", "--app":
             i += 1
             guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
-            appFilter = args[i]
+            selectors.append(.app(args[i]))
+        case "-w", "--window":
+            i += 1
+            guard i < args.count else { fail("--window requires a window ID, 'front', or pattern", code: ExitCode.usage) }
+            selectors.append(.window(args[i]))
         case "--title":
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
@@ -3104,8 +3340,22 @@ func cmdTile(_ args: [String]) {
                 fail("--gap requires a non-negative number of points", code: ExitCode.usage)
             }
             gap = g
+        case "--limit", "--max":
+            i += 1
+            guard i < args.count, let lim = Int(args[i]), lim >= 1 else {
+                fail("--limit requires a positive integer", code: ExitCode.usage)
+            }
+            limitCount = lim
+        case "--onscreen":
+            explicitOnscreen = true
+        case "--include-offscreen":
+            includeOffscreen = true
         case "--raise":
             raiseWin = true
+        case "--keep-focus":
+            keepFocus = true
+        case "--focused-first":
+            focusedFirst = true
         case "-t", "--timeout":
             i += 1
             guard i < args.count, let t = Double(args[i]), t > 0 else {
@@ -3121,36 +3371,286 @@ func cmdTile(_ args: [String]) {
         i += 1
     }
 
-    let hasBatchFlags = selectAll || appFilter != nil
-    let winQuery: String?
-    let preset: String
+    if explicitOnscreen && includeOffscreen {
+        fail("cannot combine --onscreen and --include-offscreen", code: ExitCode.usage)
+    }
+
+    let hasSelectorFlags = selectAll || !selectors.isEmpty
+    var winQuery: String? = nil
+    var staticPreset: String? = nil
+    var dynamicLayout: DynamicTileLayout? = nil
+
+    func parseLayoutToken(_ tok: String) -> (staticPreset: String?, dynamicLayout: DynamicTileLayout?) {
+        if let d = parseDynamicTileLayout(tok) { return (nil, d) }
+        if let p = canonicalTilePreset(tok) { return (p, nil) }
+        return (nil, nil)
+    }
+
+    let validLayoutHint = "left, right, top, bottom, maximize, center, top-left, top-right, bottom-left, bottom-right, left-third, center-third, right-third, left-two-thirds, right-two-thirds, grid, grid:RxC, columns, cols:N, tri-column, rows, rows:N, main-left, main-right"
 
     if positional.isEmpty {
-        fail("tile requires a preset (left, right, top, bottom, maximize, center, ...)", code: ExitCode.usage)
-    } else if positional.count == 1 {
-        guard let p = canonicalTilePreset(positional[0]) else {
-            fail("unknown tile preset '\(positional[0])'. Valid: left, right, top, bottom, maximize, center, top-left, top-right, bottom-left, bottom-right, left-third, center-third, right-third, left-two-thirds, right-two-thirds", code: ExitCode.usage)
+        if hasSelectorFlags {
+            // Default to dynamic auto-grid when multi-window selectors (--app / --window / --all) are passed without a preset!
+            dynamicLayout = .gridAuto
+        } else {
+            fail("tile requires a layout/preset (\(validLayoutHint))", code: ExitCode.usage)
         }
-        winQuery = hasBatchFlags ? nil : "front"
-        preset = p
+    } else if positional.count == 1 {
+        let parsed = parseLayoutToken(positional[0])
+        guard parsed.staticPreset != nil || parsed.dynamicLayout != nil else {
+            fail("unknown tile preset/layout '\(positional[0])'. Valid: \(validLayoutHint)", code: ExitCode.usage)
+        }
+        staticPreset = parsed.staticPreset
+        dynamicLayout = parsed.dynamicLayout
+        winQuery = hasSelectorFlags ? nil : (dynamicLayout != nil ? nil : "front")
     } else if positional.count == 2 {
-        if let p2 = canonicalTilePreset(positional[1]) {
+        let p2 = parseLayoutToken(positional[1])
+        let p1 = parseLayoutToken(positional[0])
+        if p2.staticPreset != nil || p2.dynamicLayout != nil {
             winQuery = positional[0]
-            preset = p2
-        } else if let p1 = canonicalTilePreset(positional[0]) {
-            preset = p1
+            staticPreset = p2.staticPreset
+            dynamicLayout = p2.dynamicLayout
+        } else if p1.staticPreset != nil || p1.dynamicLayout != nil {
+            staticPreset = p1.staticPreset
+            dynamicLayout = p1.dynamicLayout
             winQuery = positional[1]
         } else {
-            fail("unknown tile preset '\(positional[1])'. Valid: left, right, top, bottom, maximize, center, top-left, top-right, bottom-left, bottom-right, left-third, center-third, right-third, left-two-thirds, right-two-thirds", code: ExitCode.usage)
+            fail("unknown tile preset/layout '\(positional[1])'. Valid: \(validLayoutHint)", code: ExitCode.usage)
         }
     } else {
-        fail("too many arguments for tile (expected [window] <preset>)", code: ExitCode.usage)
+        fail("too many arguments for tile (expected [window] <preset|layout>)", code: ExitCode.usage)
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
-    let isBatch = hasBatchFlags || forceRegex || isBatchQuery(winQuery, forceRegex: forceRegex)
+
+    // Dynamic multi-window layout mode (grid, grid:RxC, columns, cols:N, tri-column, rows, rows:N, main-left, main-right)
+    if let dyn = dynamicLayout {
+        let onscreenScope = includeOffscreen ? false : true
+        let (allWinsNow, _) = collectWindows(includeAll: false)
+        let origFocused = currentFocusedWindowEntry(in: allWinsNow)
+
+        let (rawMatched, displays) = resolveOrderedTileWindows(
+            selectors: selectors, positionalQuery: winQuery, titleFilter: titleFilter,
+            selectAll: selectAll || (!hasSelectorFlags && winQuery == nil),
+            forceRegex: forceRegex, onscreenOnly: onscreenScope
+        )
+        guard !rawMatched.isEmpty else {
+            fail("no windows matched selector", code: ExitCode.failed)
+        }
+
+        // Determine target display (explicit -d, else display of origFocused if in set, else first window's display)
+        let targetDisp: DisplayInfo
+        if let dq = displayQuery {
+            targetDisp = resolveDisplay(dq, in: displays)
+        } else if let of = origFocused, rawMatched.contains(where: { $0.wid == of.wid }),
+                  let d = displays.first(where: { $0.uuid == of.displayUUID }) {
+            targetDisp = d
+        } else if let firstUUID = rawMatched.first?.displayUUID,
+                  let d = displays.first(where: { $0.uuid == firstUUID }) {
+            targetDisp = d
+        } else if let firstDisp = displays.first {
+            targetDisp = firstDisp
+        } else {
+            fail("no online displays found", code: ExitCode.failed)
+        }
+
+        // Scope to target display if user didn't pass explicit --display or explicit -w IDs across displays
+        var ordered = rawMatched
+        if displayQuery == nil {
+            let explicitWIDs = Set(selectors.compactMap { s -> UInt32? in
+                if case .window(let q) = s { return UInt32(q.trimmingCharacters(in: .whitespaces)) }
+                return nil
+            })
+            let onDisp = ordered.filter { $0.displayUUID == targetDisp.uuid || explicitWIDs.contains($0.wid) }
+            if !onDisp.isEmpty { ordered = onDisp }
+        }
+
+        if focusedFirst, let of = origFocused, let idx = ordered.firstIndex(where: { $0.wid == of.wid }), idx > 0 {
+            let item = ordered.remove(at: idx)
+            ordered.insert(item, at: 0)
+        }
+
+        var eligible: [WindowEntry] = []
+        var skipped: [(WindowEntry, String)] = []
+        for w in ordered {
+            if w.fullscreen == true {
+                skipped.append((w, "fullscreen")); continue
+            }
+            eligible.append(w)
+        }
+        if let lim = limitCount, eligible.count > lim {
+            eligible = Array(eligible.prefix(lim))
+        }
+
+        func skipJSON() -> JSON {
+            .arr(skipped.map { (w, r) in .obj([("wid", .int(Int(w.wid))), ("app", .str(w.app)), ("reason", .str(r))]) })
+        }
+        if eligible.isEmpty {
+            fail("all \(skipped.count) matched window(s) were ineligible to tile", code: ExitCode.refused, extra: [("skipped", skipJSON())])
+        }
+
+        let (rects, gridRows, gridCols) = computeDynamicTileRects(layout: dyn, count: eligible.count, visibleFrame: targetDisp.visibleFrame, gap: gap)
+        let layoutName = dyn.canonicalName
+
+        struct DynPlan {
+            let slot: Int
+            let win: WindowEntry
+            let targetBounds: RectBox
+            let alreadyThere: Bool
+        }
+        var plans: [DynPlan] = []
+        for (idx, w) in eligible.enumerated() {
+            let tb = rects[idx]
+            plans.append(DynPlan(slot: idx, win: w, targetBounds: tb, alreadyThere: w.bounds.roughlyEquals(tb, tolerance: 2.0)))
+        }
+        let toChange = plans.filter { !$0.alreadyThere }
+        let unchanged = plans.filter { $0.alreadyThere }
+
+        if dryRun || toChange.isEmpty {
+            let ms = msSince(t0)
+            if jsonMode {
+                var fields: [(String, JSON)] = [
+                    ("success", .bool(true)),
+                    ("batch", .bool(true)),
+                    ("layout_kind", .str("dynamic")),
+                    ("changed", .bool(!toChange.isEmpty)),
+                    ("dry_run", .bool(dryRun)),
+                    ("preset", .str(layoutName)),
+                    ("grid", .obj([("rows", .int(gridRows)), ("cols", .int(gridCols))])),
+                    ("display", targetDisp.stubJSON),
+                    ("matched", .int(eligible.count)),
+                    ("changed_count", .int(toChange.count)),
+                    ("unchanged_count", .int(unchanged.count)),
+                    ("skipped_count", .int(skipped.count)),
+                    ("windows", .arr(plans.map {
+                        .obj([
+                            ("slot", .int($0.slot)),
+                            ("wid", .int(Int($0.win.wid))),
+                            ("app", .str($0.win.app)),
+                            ("changed", .bool(!$0.alreadyThere)),
+                            ("was_bounds", $0.win.bounds.json),
+                            ("target_bounds", $0.targetBounds.json)
+                        ])
+                    })),
+                    ("skipped", skipJSON()),
+                    ("ms", .int(ms))
+                ]
+                if keepFocus, let of = origFocused { fields.append(("kept_focus_wid", .int(Int(of.wid)))) }
+                emit(.obj(fields))
+            } else if dryRun {
+                say("[dry-run] Dynamic tile '\(layoutName)' (\(gridRows)x\(gridCols)) for \(eligible.count) window(s) on Display [\(targetDisp.index)] \(targetDisp.name): would move \(toChange.count), unchanged \(unchanged.count), skipped \(skipped.count)")
+            } else {
+                say("All \(unchanged.count) matched window(s) are already tiled '\(layoutName)' (\(gridRows)x\(gridCols))")
+            }
+            return
+        }
+
+        requireAX("tile windows")
+        var tiledJSON: [JSON] = []
+        var unconfirmed: [WindowEntry] = []
+        for p in plans {
+            guard let axWin = findAXWindow(pid: p.win.pid, wid: p.win.wid, title: p.win.title) else {
+                skipped.append((p.win, "no_ax_handle")); continue
+            }
+            if axBool(axWin, "AXFullScreen") == true { skipped.append((p.win, "fullscreen")); continue }
+            if !p.alreadyThere {
+                if !axIsSettable(axWin, kAXSizeAttribute) || !axIsSettable(axWin, kAXPositionAttribute) {
+                    skipped.append((p.win, "not_resizable")); continue
+                }
+                let pt = CGPoint(x: p.targetBounds.x, y: p.targetBounds.y)
+                let sz = CGSize(width: p.targetBounds.width, height: p.targetBounds.height)
+                _ = setAXPoint(axWin, pt); _ = setAXSize(axWin, sz); _ = setAXPoint(axWin, pt); _ = setAXSize(axWin, sz)
+            }
+            if raiseWin {
+                if let app = NSRunningApplication(processIdentifier: p.win.pid) {
+                    if app.isHidden { _ = app.unhide() }
+                    _ = activateApp(app)
+                }
+                _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            }
+            if p.alreadyThere { continue }
+
+            let deadline = Date().addingTimeInterval(timeout)
+            var actual = p.win.bounds
+            var ok = false
+            while true {
+                if let b = currentWindowInfo(wid: p.win.wid).bounds ?? axBounds(axWin) {
+                    actual = b
+                    if b.roughlyEquals(p.targetBounds, tolerance: 20.0) { ok = true; break }
+                }
+                if Date() >= deadline { break }
+                usleep(35_000)
+            }
+            if ok {
+                tiledJSON.append(.obj([
+                    ("slot", .int(p.slot)),
+                    ("wid", .int(Int(p.win.wid))),
+                    ("app", .str(p.win.app)),
+                    ("was_bounds", p.win.bounds.json),
+                    ("now_bounds", actual.json)
+                ]))
+            } else {
+                unconfirmed.append(p.win)
+            }
+        }
+
+        // Restore original focused window if --keep-focus was requested
+        if keepFocus, let of = origFocused {
+            if let axOrig = findAXWindow(pid: of.pid, wid: of.wid, title: of.title) {
+                if let app = NSRunningApplication(processIdentifier: of.pid) {
+                    if app.isHidden { _ = app.unhide() }
+                    _ = activateApp(app)
+                }
+                _ = AXUIElementSetAttributeValue(axOrig, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementSetAttributeValue(axOrig, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(axOrig, kAXRaiseAction as CFString)
+            }
+        }
+
+        let ms = msSince(t0)
+        if !unconfirmed.isEmpty {
+            fail("\(unconfirmed.count) window(s) did not confirm dynamic tile '\(layoutName)' within \(String(format: "%.1f", timeout))s",
+                 code: ExitCode.unconfirmed, extra: [("batch", .bool(true)), ("unconfirmed", .arr(unconfirmed.map(\.json))), ("ms", .int(ms))])
+        }
+        if jsonMode {
+            var fields: [(String, JSON)] = [
+                ("success", .bool(true)),
+                ("batch", .bool(true)),
+                ("layout_kind", .str("dynamic")),
+                ("changed", .bool(!tiledJSON.isEmpty)),
+                ("dry_run", .bool(false)),
+                ("preset", .str(layoutName)),
+                ("grid", .obj([("rows", .int(gridRows)), ("cols", .int(gridCols))])),
+                ("display", targetDisp.stubJSON),
+                ("matched", .int(eligible.count)),
+                ("changed_count", .int(tiledJSON.count)),
+                ("unchanged_count", .int(unchanged.count)),
+                ("skipped_count", .int(skipped.count)),
+                ("windows", .arr(tiledJSON)),
+                ("skipped", skipJSON()),
+                ("ms", .int(ms))
+            ]
+            if keepFocus, let of = origFocused { fields.append(("kept_focus_wid", .int(Int(of.wid)))) }
+            emit(.obj(fields))
+        } else {
+            say("Tiled \(tiledJSON.count) window(s) -> \(layoutName) (\(gridRows)x\(gridCols), unchanged: \(unchanged.count), skipped: \(skipped.count), \(ms)ms)")
+        }
+        return
+    }
+
+    let preset = staticPreset!
+    let isBatch = hasSelectorFlags || forceRegex || isBatchQuery(winQuery, forceRegex: forceRegex)
     if isBatch {
-        let (matched, displays) = resolveWindowsBatch(query: winQuery, appFilter: appFilter, titleFilter: titleFilter, forceRegex: forceRegex)
+        let (allWinsNow, _) = collectWindows(includeAll: false)
+        let origFocused = keepFocus ? currentFocusedWindowEntry(in: allWinsNow) : nil
+        var (matched, displays) = resolveOrderedTileWindows(
+            selectors: selectors, positionalQuery: winQuery, titleFilter: titleFilter,
+            selectAll: selectAll, forceRegex: forceRegex, onscreenOnly: explicitOnscreen
+        )
+        if let lim = limitCount, matched.count > lim {
+            matched = Array(matched.prefix(lim))
+        }
         guard !matched.isEmpty else {
             fail("no windows matched selector", code: ExitCode.failed)
         }
@@ -3247,6 +3747,12 @@ func cmdTile(_ args: [String]) {
             } else {
                 unconfirmed.append(p.win)
             }
+        }
+        if keepFocus, let of = origFocused, let axOrig = findAXWindow(pid: of.pid, wid: of.wid, title: of.title) {
+            if let app = NSRunningApplication(processIdentifier: of.pid) { _ = activateApp(app) }
+            _ = AXUIElementSetAttributeValue(axOrig, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(axOrig, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(axOrig, kAXRaiseAction as CFString)
         }
         let ms = msSince(t0)
         if !unconfirmed.isEmpty {
@@ -3465,7 +3971,7 @@ Commands:
   unhide       Unhide a hidden application (alias: show)
   quit         Quit a running application cleanly (with safety guards)
   resize       Resize a window to <WxH> (points or display %)
-  tile         Snap a window to a screen layout preset (left, right, top, bottom, maximize, center, ...)
+  tile         Snap window(s) to presets or dynamically tile (grid, grid:RxC, columns, tri-column, rows, main-left)
   watch        Stream live app focus and lifecycle events (NDJSON with -j)
   version      Show tool and suite version provenance
   help         Show help for a command
@@ -3476,6 +3982,11 @@ Global Options:
   -q, --quiet     Suppress non-essential stdout text
   -V, --version   Show tool and suite version provenance
   -h, --help      Show help (use '<command> --help' for subcommand details)
+
+Key Selectors & Subcommand Flags:
+  batch / group   '*' | all | --all, globs ('Term*'), regex ('/A|B/', re:<expr>, --regex), -a/--app <pat|current>
+  tile dynamic    repeatable -a/--app & -w/--window, --limit <N>, --gap <pt>, --keep-focus, --focused-first
+  safety guards   batch close/quit, protected system apps, and quit --kill require --force (exit 3)
 
 Exit Codes:
   0  Success / verified
@@ -3491,10 +4002,12 @@ Examples:
   \(TOOL_NAME) raise Spotify
   \(TOOL_NAME) focus 12345
   \(TOOL_NAME) tile left
-  \(TOOL_NAME) tile Safari right --gap 8
+  \(TOOL_NAME) tile --app current grid --limit 4 --gap 8 --raise --keep-focus
+  \(TOOL_NAME) tile --app Safari --app Firefox --window 123 --gap 0
+  \(TOOL_NAME) tile --app current tri-column --limit 3 --raise --keep-focus
   \(TOOL_NAME) resize front 1280x800 --center
-  \(TOOL_NAME) minimize front
-  \(TOOL_NAME) hide Slack
+  \(TOOL_NAME) minimize --app current
+  \(TOOL_NAME) hide "/Slack|Messages/"
   \(TOOL_NAME) watch -j | jq --unbuffered -r '.app'
 """)
 }
@@ -3783,27 +4296,46 @@ Examples:
 """)
     case "tile":
         print("""
-Usage: \(TOOL_NAME) tile [window|pattern] <preset> [options]
-       \(TOOL_NAME) tile --app <pattern>|--all <preset> [options]
+Usage: \(TOOL_NAME) tile [window|pattern] <preset|layout> [options]
+       \(TOOL_NAME) tile --app <pattern> [--app <pat>...] [--window <wid>...] [layout] [options]
 
-Snap one or more windows (defaults to 'front') to a layout preset on the display's
-visible frame (respecting menu bar and Dock) and verify bounds via read-back.
-Supports '*', 'all', globs (*, ?), regex (re:<expr>, /<expr>/, --regex), --app, and --all for group ops.
+Snap one or more windows (defaults to 'front') to a layout preset, OR dynamically arrange
+an arbitrary/ordered selection of onscreen windows across the display's visible frame
+(respecting menu bar and Dock) with read-back verification.
 
-Presets:
+When repeatable --app / --window / --all selectors are passed without a layout argument,
+'grid' is used automatically.
+
+Single-Window Presets:
   Halves:    left, right, top, bottom
   Full:      maximize (max, full), center
   Quarters:  top-left (tl), top-right (tr), bottom-left (bl), bottom-right (br)
   Thirds:    left-third, center-third, right-third, left-two-thirds, right-two-thirds
 
+Dynamic Multi-Window Layouts:
+  grid                 Auto balanced grid for any N windows (e.g. 4 -> 2x2, 6 -> 3x2)
+  grid:<R>x<C>         Explicit R rows by C columns (e.g. grid:2x2, grid:2x3)
+  columns (cols)       Side-by-side equal vertical columns for all N windows
+  cols:<N>             Fixed N columns (auto rows as needed)
+  tri-column (3col)    3 equal vertical columns (shorthand for cols:3)
+  rows                 Stacked equal horizontal rows for all N windows
+  rows:<N>             Fixed N rows (auto columns as needed)
+  main-left / main-right  Master window on half, remaining windows stacked on the other half
+
 Options:
-  -a, --app <pattern>    Batch: tile all windows of matching app(s)
+  -a, --app <pattern>    Repeatable (ordered): tile windows of matching app(s) or 'current'
+  -w, --window <target>  Repeatable (ordered): include specific wid, 'front', or pattern
   --title <pattern>      Narrow window match by title (string, glob, or regex)
-  --all                  Batch: tile all matching windows
+  --all                  Tile all matching windows
   --regex                Treat patterns as regular expressions
+  --limit, --max <N>     Tile only the first N matched windows (e.g. --limit 4 grid)
+  --onscreen             Restrict static batch presets to onscreen windows only
+  --include-offscreen    Include offscreen windows in dynamic multi-window layouts
   -d, --display <target> Tile onto a specific display (index, main, name, UUID)
   --gap <points>         Outer and split padding in points (default 0)
-  --raise                Raise window(s) after tiling
+  --raise                Raise tiled window(s) after tiling
+  --keep-focus           Restore focus to the originally focused window after tiling
+  --focused-first        Place the currently focused window in slot 0 (top-left / main)
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview target bounds without moving/resizing
   -j, --json             Single-line JSON output
@@ -3812,9 +4344,11 @@ Options:
 
 Examples:
   \(TOOL_NAME) tile left
-  \(TOOL_NAME) tile --app Terminal left --gap 8
-  \(TOOL_NAME) tile "*" maximize --dry-run
-  \(TOOL_NAME) tile "/Safari|Firefox/" right
+  \(TOOL_NAME) tile --app current grid --limit 4 --gap 8 --raise --keep-focus
+  \(TOOL_NAME) tile --app current tri-column --limit 3 --gap 8 --raise --keep-focus
+  \(TOOL_NAME) tile --app Safari --app Firefox --window 123 --gap 0
+  \(TOOL_NAME) tile --all grid:2x3 --gap 8 --dry-run -j
+  \(TOOL_NAME) tile "/Safari|Firefox/" columns --gap 6
 """)
     case "watch":
         print("""

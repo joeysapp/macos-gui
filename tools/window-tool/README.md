@@ -22,7 +22,7 @@ Owns per-window and per-application focus, visibility, lifecycle, and geometry �
 | `unhide <app>` | `show` | Unhide a hidden application (`--raise` optional) with read-back |
 | `quit <app>` | — | Cleanly quit a running application (`terminate()`; protected system apps, ancestor processes, and `--kill` require `--force`) |
 | `resize <window> <WxH>` | — | Resize a window to points (`1280x800`), display % (`80%x80%`), or partial (`1200x`, `x800`), with optional `--at X,Y` or `--center` |
-| `tile [window] <preset>` | — | Snap a window (defaults to `front`) to a layout preset on the display's `visibleFrame` (respecting menu bar & Dock) |
+| `tile [window] [preset\|layout]` | — | Snap window(s) to presets (`left`, `right`, …) OR dynamically tile repeatable `--app`/`--window`/`--all` selections (`grid`, `grid:RxC`, `columns`, `tri-column`, `rows`, `main-left`, `main-right`) on `visibleFrame` |
 | `watch` | — | Zero-CPU `NSWorkspace` live stream of app focus & lifecycle events (`--initial`, `-a/--app`, NDJSON with `-j`) |
 | `version` | `-V`, `--version` | Tool and `macos-gui` suite SemVer + commit + UTC build provenance |
 | `help [cmd]` | `-h`, `--help` | Global or per-command help |
@@ -43,7 +43,7 @@ Shared across `window-tool` and `spaces-tool`:
 - **All-target selectors**: `"*"` (quote in zsh), `all`, or `--all` operate on all matching windows/apps.
 - **Wildcards / globs**: `*` and `?` match case-insensitively (`"Term*"`, `"*Chrome*"`, `"Space ?"`).
 - **Regex**: `re:<expr>`, `/<expr>/` (case-insensitive), or `--regex` (invalid regex exits `2`).
-- **App group ops (`-a, --app <pattern>`)**: Targets **all** windows/apps matching the pattern (e.g. `window-tool minimize --app Safari`, `window-tool tile --app Terminal left`, `window-tool resize --app "Term*" 1200x800`, `window-tool hide --app "/Slack|Discord/"`).
+- **App group ops (`-a, --app <pattern>`)**: Targets **all** windows/apps matching the pattern, or `--app current` / `--app front` for all windows of the currently frontmost application (e.g. `window-tool minimize --app current`, `window-tool tile --app current grid --limit 4`, `window-tool resize --app "Term*" 1200x800`, `window-tool hide --app "/Slack|Discord/"`).
 - **Safety guards**: Any batch/wildcard/regex `close` or `quit` refuses with exit `3` unless `--force` is passed (and batch `quit` still skips protected system apps and ancestor processes).
 
 ## Subcommand Options
@@ -59,8 +59,9 @@ Shared across `window-tool` and `spaces-tool`:
 - **`unhide`**: `--raise`, `-t, --timeout <sec>`, `-n, --dry-run`
 - **`quit`**: `--kill` (requires `--force`), `-f, --force`, `-t, --timeout <sec>` (default `5.0`), `-n, --dry-run`
 - **`resize`**: `--title <substr>`, `--at <X,Y>`, `--center`, `-d, --display <target>`, `--raise`, `-t, --timeout <sec>`, `-n, --dry-run`
-- **`tile`**: `--title <substr>`, `-d, --display <target>`, `--gap <points>`, `--raise`, `-t, --timeout <sec>`, `-n, --dry-run`
-  - Presets: `left`, `right`, `top`, `bottom`, `maximize` (`max`, `full`), `center`, `top-left` (`tl`), `top-right` (`tr`), `bottom-left` (`bl`), `bottom-right` (`br`), `left-third`, `center-third`, `right-third`, `left-two-thirds`, `right-two-thirds`
+- **`tile`**: repeatable ordered `-a, --app <pattern|current>`, repeatable ordered `-w, --window <wid|front|pattern>`, `--title <substr>`, `--all`, `--regex`, `--limit/--max <N>`, `--onscreen`, `--include-offscreen`, `-d, --display <target>`, `--gap <points>`, `--raise`, `--keep-focus`, `--focused-first`, `-t, --timeout <sec>`, `-n, --dry-run`
+  - Single-window presets: `left`, `right`, `top`, `bottom`, `maximize` (`max`, `full`), `center`, `top-left` (`tl`), `top-right` (`tr`), `bottom-left` (`bl`), `bottom-right` (`br`), `left-third`, `center-third`, `right-third`, `left-two-thirds`, `right-two-thirds`
+  - Dynamic multi-window layouts (auto-scoped to onscreen windows on current Space/display; defaults to `grid` when `--app`/`--window`/`--all` are given with no layout arg): `grid`, `grid:<R>x<C>` (e.g. `grid:2x2`, `grid:2x3`), `columns` (`cols`), `cols:<N>`, `tri-column` (`3col`, `thirds`), `rows`, `rows:<N>`, `main-left`, `main-right`
 - **`watch`**: `-a, --app <filter>`, `--initial`
 
 ## Exit Codes
@@ -120,9 +121,24 @@ window-tool watch -j | jq -r --unbuffered 'select(.event=="app_launched" and (.a
 window-tool hide "/Slack|Messages|Mail/"
 window-tool unhide all
 
-# 6. Tile all Terminal windows left or resize all Safari windows together
-window-tool tile --app Terminal left --gap 8
+# 6. Move all windows of the current-focused app to Space 3, follow, keep focus & auto-grid first 4 (or tri-column first 3)
+WID="$(window-tool front -j | jq -r '.window.wid')" && \
+  spaces-tool move --app current --space 3 --follow && \
+  window-tool focus "$WID" && \
+  window-tool tile --app current grid --limit 4 --gap 8 --raise --keep-focus
+
+WID="$(window-tool front -j | jq -r '.window.wid')" && \
+  spaces-tool move --app current --space 3 --follow && \
+  window-tool focus "$WID" && \
+  window-tool tile --app current tri-column --limit 3 --gap 8 --raise --keep-focus
+
+# 7. Vacate Space 1 into Space 3 and dynamically tile ordered multi-selections (defaults to auto-grid!)
+spaces-tool switch 3 && spaces-tool move --from-space 1 --space 3 && \
+  window-tool tile --app Safari --app Firefox --window 123 --gap 0
+
+# 8. Resize all Safari windows together or arrange all onscreen windows in a master-stack split
 window-tool resize --app "Safari*" 1280x800 --center
+window-tool tile --all main-left --focused-first --gap 8 --raise --keep-focus
 ```
 
 ## Permissions & Safety

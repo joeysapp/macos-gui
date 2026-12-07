@@ -176,7 +176,26 @@ if [[ -n "$PICK_WID" ]]; then
         assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "tile --app <app> left --dry-run (app group op)" "$BIN" tile --app "$PICK_APP" left --dry-run -j
         assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "resize --app <app> 900x700 --dry-run (app group op)" "$BIN" resize --app "$PICK_APP" 900x700 --dry-run -j
         assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "minimize --app <app> --dry-run (app group op)" "$BIN" minimize --app "$PICK_APP" --dry-run -j
+        # Dynamic multi-window layouts, default grid, ordered multi-select, --limit, --keep-focus
+        assert_json_expr 0 "d['success'] is True and d['layout_kind']=='dynamic' and d['preset']=='grid' and d['dry_run'] is True and 'grid' in d" \
+            "tile --app <app> --window <wid> --gap 0 --dry-run (default auto-grid)" \
+            "$BIN" tile --app "$PICK_APP" --window "$PICK_WID" --gap 0 --dry-run -j
+        assert_json_expr 0 "d['success'] is True and d['layout_kind']=='dynamic' and d['preset']=='grid' and d['matched']<=4 and d['dry_run'] is True" \
+            "tile --all grid --limit 4 --keep-focus --dry-run" \
+            "$BIN" tile --all grid --limit 4 --keep-focus --dry-run -j
+        assert_json_expr 0 "d['success'] is True and d['layout_kind']=='dynamic' and d['preset']=='tri-column' and d['matched']<=3 and d['dry_run'] is True" \
+            "tile --all tri-column --limit 3 --gap 8 --dry-run" \
+            "$BIN" tile --all tri-column --limit 3 --gap 8 --dry-run -j
+        assert_json_expr 0 "d['success'] is True and d['layout_kind']=='dynamic' and d['preset']=='grid:2x2' and d['grid']=={'rows':2,'cols':2}" \
+            "tile --all grid:2x2 --dry-run" \
+            "$BIN" tile --all grid:2x2 --dry-run -j
+        assert_json_expr 0 "d['success'] is True and d['layout_kind']=='dynamic' and d['preset']=='main-left'" \
+            "tile --all main-left --focused-first --dry-run" \
+            "$BIN" tile --all main-left --focused-first --dry-run -j
     fi
+    assert_json_expr 0 "isinstance(d['windows'], list)" "list --app current -j" "$BIN" list --app current -j
+    assert_json_expr 2 "d['success'] is False and d['code']==2" "tile --limit 0 usage error" "$BIN" tile --all grid --limit 0 -j
+    assert_json_expr 2 "d['success'] is False and d['code']==2" "tile --onscreen + --include-offscreen conflict" "$BIN" tile --all grid --onscreen --include-offscreen -j
 fi
 
 # 7. watch --initial NDJSON smoke test

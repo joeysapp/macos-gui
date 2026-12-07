@@ -138,6 +138,7 @@ except Exception:
 
 _spaces-tool_apps() {
     local -a apps
+    apps=('current')
     local app
     for app in /Applications/*.app(N) /System/Applications/*.app(N) ~/Applications/*.app(N); do
         apps+=("${${app:t}%.app}")

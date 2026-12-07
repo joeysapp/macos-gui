@@ -183,6 +183,11 @@ if [[ -n "$PICK_APP" ]]; then
     assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" \
         "move --app <app> main --dry-run (app group display move)" "$BIN" move --app "$PICK_APP" main --dry-run -j
 fi
+assert_json_expr 0 "isinstance(d['windows'], list)" "windows --app current -j" "$BIN" windows --app current -j
+if python3 -c 'import json,sys; ws=json.loads(sys.stdin.read())["windows"]; exit(0 if ws else 1)' <<< "$("$BIN" windows --app current -j 2>/dev/null)" 2>/dev/null; then
+    assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" \
+        "move --app current --space current --dry-run" "$BIN" move --app current --space current --dry-run -j
+fi
 
 # 6. controls.json: schema (value kinds incl. number, value-taking do, one-line fragile), and move-to-space's
 #    own arguments parse (run as a dry run with a Space number filled in).

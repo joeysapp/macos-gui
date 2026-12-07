@@ -1028,6 +1028,27 @@ func isAllKeyword(_ s: String) -> Bool {
     return t == "*" || t == "{*}" || t == "all"
 }
 
+func isCurrentAppKeyword(_ s: String) -> Bool {
+    let t = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return t == "current" || t == "front" || t == "focused" || t == "frontmost"
+}
+
+func filterWindowsByApp(_ af: String, in list: [WindowEntry], forceRegex: Bool) -> [WindowEntry] {
+    if !forceRegex && isCurrentAppKeyword(af) {
+        if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            let byPID = list.filter { $0.pid == frontPID }
+            if !byPID.isEmpty { return byPID }
+        }
+        return list.filter { $0.isFrontmostApp }
+    }
+    let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
+    if !am.isExplicitPattern {
+        let exact = list.filter { am.matchesExact($0.app) }
+        if !exact.isEmpty { return exact }
+    }
+    return list.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
+}
+
 func deduplicateWindows(_ wins: [WindowEntry]) -> [WindowEntry] {
     var seen: Set<UInt32> = []
     var out: [WindowEntry] = []
@@ -1050,7 +1071,7 @@ func resolveWindow(_ query: String, titleFilter: String?, forceRegex: Bool = fal
         candidates = candidates.filter { tm.matches($0.title) }
     }
 
-    if lower == "focused" || lower == "front" || lower == "frontmost" {
+    if lower == "focused" || lower == "front" || lower == "frontmost" || lower == "current" {
         if let front = candidates.first(where: { $0.onscreen && $0.isFrontmostApp })
             ?? candidates.first(where: { $0.onscreen }) {
             return front
@@ -1099,17 +1120,7 @@ func resolveWindowsBatch(query: String?, appFilter: String?, titleFilter: String
         candidates = candidates.filter { $0.spaceID == sid }
     }
     if let af = appFilter, !af.isEmpty {
-        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
-        if !am.isExplicitPattern {
-            let exact = candidates.filter { am.matchesExact($0.app) }
-            if !exact.isEmpty {
-                candidates = exact
-            } else {
-                candidates = candidates.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
-            }
-        } else {
-            candidates = candidates.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
-        }
+        candidates = filterWindowsByApp(af, in: candidates, forceRegex: forceRegex)
     }
     if let tf = titleFilter, !tf.isEmpty {
         let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
@@ -1117,7 +1128,7 @@ func resolveWindowsBatch(query: String?, appFilter: String?, titleFilter: String
     }
     if let q = query, !q.isEmpty, !isAllKeyword(q) {
         let lower = q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower == "focused" || lower == "front" || lower == "frontmost" {
+        if lower == "focused" || lower == "front" || lower == "frontmost" || lower == "current" {
             if let front = candidates.first(where: { $0.onscreen && $0.isFrontmostApp })
                 ?? candidates.first(where: { $0.onscreen }) {
                 return [front]
@@ -1659,8 +1670,7 @@ func cmdWindows(_ args: [String]) {
     if let d = dispFilter { wins = wins.filter { $0.displayUUID == d.uuid } }
     if let sid = spaceIDFilter { wins = wins.filter { $0.spaceID == sid } }
     if let af = appFilter {
-        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
-        wins = wins.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
+        wins = filterWindowsByApp(af, in: wins, forceRegex: forceRegex)
     }
     if let tf = titleFilter {
         let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
@@ -2955,6 +2965,12 @@ Global Options:
   -V, --version   Show tool and suite version provenance
   -h, --help      Show help (use '<command> --help' for subcommand details)
 
+Key Selectors & Subcommand Flags:
+  windows / move  -a/--app <pattern|current>, --title <pattern>, --regex, -d/--display <target>
+  move batch      '*' | all | --all, --from-space <space>, -s/--space <space>, --follow
+  move display    -p/--position <fit|center|keep|maximize>, --raise
+  open            -s/--space <target>, -b/--bundle <id>, --new, -g/--background, -e KEY=VAL
+
 Exit Codes:
   0  Success / verified
   1  Failed (missing permission, target not found, runtime error)
@@ -2966,12 +2982,15 @@ Examples:
   \(TOOL_NAME) list
   \(TOOL_NAME) list -j | jq '.displays[].spaces[] | {index, id, active, window_count}'
   \(TOOL_NAME) current -j
-  \(TOOL_NAME) windows --app Terminal -j
+  \(TOOL_NAME) windows --app current -j
   \(TOOL_NAME) switch 2
   \(TOOL_NAME) switch next
   \(TOOL_NAME) switch back
   \(TOOL_NAME) move Safari next --position center
   \(TOOL_NAME) move front --space 3
+  \(TOOL_NAME) move --app current --space 3 --follow
+  \(TOOL_NAME) move --from-space 1 --space 3
+  \(TOOL_NAME) move "*" --space current
   \(TOOL_NAME) open Firefox --space 3
   \(TOOL_NAME) watch -j
 """)
@@ -3027,7 +3046,7 @@ and Space coordinates.
 Options:
   -d, --display <target>   Filter by display
   -s, --space <target>     Filter by Space
-  -a, --app <pattern>      Filter by app name or bundle ID (string, glob *, ?, or re:/.../)
+  -a, --app <pattern>      Filter by app name, bundle ID, or 'current' (string, glob *, ?, or re:/.../)
   --title <pattern>        Filter by window title (string, glob *, ?, or re:/.../)
   --regex                  Treat --app and --title patterns as regular expressions
   --onscreen               Only currently onscreen windows
@@ -3094,7 +3113,7 @@ Window & group forms:
   '*' | all                Batch: ALL eligible windows (quote '*' in zsh)
   <glob>                   Batch: wildcard match with * or ? (e.g. 'Term*', '*Chrome*')
   re:<expr> | /<expr>/     Batch: case-insensitive regex match (e.g. '/Safari|Firefox/')
-  -a, --app <pattern>      Batch: ALL windows of matching app(s) (string, glob, or regex)
+  -a, --app <pattern>      Batch: ALL windows of matching app(s) or 'current' (frontmost app)
   --all                    Batch: ALL windows matching filters
   --from-space <space>     Batch: ALL windows currently on <space>
 
