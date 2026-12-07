@@ -1,0 +1,22 @@
+{
+  "tool": "display-tool",
+  "controls": [
+    {
+      "name": "display-mode",
+      "says": "whether the secondary display mirrors the main display or extends it",
+      "phrases": ["display mode", "screen mirroring mode"],
+      "value": "enum:mirror|extend",
+      "values": "mirror or extend",
+      "get": ["list", "-j"],
+      "read": "*.isMirrored",
+      "set": ["{value}", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "display-toggle",
+      "says": "toggle the secondary display between mirror and extend",
+      "phrases": ["toggle display", "toggle mirror"],
+      "do": ["toggle", "-j"]
+    }
+  ]
+}

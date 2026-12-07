@@ -1,0 +1,22 @@
+{
+  "tool": "background-tool",
+  "controls": [
+    {
+      "name": "background",
+      "says": "the picture on its displays (every display)",
+      "value": "path",
+      "values": "a picture's whole path (every display)",
+      "get": ["get", "-j"],
+      "read": "*.wallpaper",
+      "set": ["set", "{value}", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "displays",
+      "says": "its displays: name, size and UUID",
+      "get": ["list", "-j"],
+      "read": "*",
+      "show": "{name} {resolution} {uuid}"
+    }
+  ]
+}

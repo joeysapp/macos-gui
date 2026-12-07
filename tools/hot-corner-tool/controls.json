@@ -1,0 +1,29 @@
+{
+  "tool": "hot-corner-tool",
+  "controls": [
+    {
+      "name": "desktop",
+      "says": "Show Desktop: the windows move aside, or come back",
+      "phrases": ["show desktop", "desktop"],
+      "do": ["desktop", "-j"]
+    },
+    {
+      "name": "mission-control",
+      "says": "Mission Control: every window and Space, or back",
+      "phrases": ["mission control"],
+      "do": ["mission-control", "-j"]
+    },
+    {
+      "name": "app-windows",
+      "says": "the front app's windows (App Exposé), or back",
+      "phrases": ["app windows", "application windows"],
+      "do": ["app-windows", "-j"]
+    },
+    {
+      "name": "notification-center",
+      "says": "Notification Center, open or closed",
+      "phrases": ["notification center", "notifications"],
+      "do": ["notification-center", "-j"]
+    }
+  ]
+}

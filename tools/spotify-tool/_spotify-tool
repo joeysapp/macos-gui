@@ -1,0 +1,175 @@
+#compdef spotify-tool
+
+# Zsh completion for spotify-tool.
+# Saved aliases are dynamically read from ~/.config/macos-gui/spotify_aliases.json.
+
+_spotify-tool_aliases() {
+    local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/macos-gui/spotify_aliases.json"
+    local -a items
+    if [[ -f "$cfg" && $+commands[python3] -eq 1 ]]; then
+        local line
+        while IFS= read -r line; do
+            [[ -n $line ]] && items+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        d = json.load(f)
+    for k in sorted(d):
+        uri = str(d[k]).replace(":", "\\:")
+        print(f"{k}:{uri}")
+except Exception:
+    pass
+' "$cfg" 2>/dev/null)
+    fi
+    (( $#items )) && _describe -t aliases 'saved Spotify alias' items
+}
+
+_spotify-tool() {
+    local curcontext="$curcontext" state line ret=1
+    typeset -A opt_args
+
+    local -a subcmds
+    subcmds=(
+        'status:Live snapshot of player state, position, volume, modes, and current track'
+        'track:Detailed current track metadata, URL/URI, artwork URL, --copy, --open'
+        'now:Alias for track'
+        'play:Resume playback or play a URI, open.spotify.com URL, or saved alias'
+        'pause:Pause playback with read-back verification'
+        'toggle:Toggle play/pause (alias: playpause)'
+        'playpause:Alias for toggle'
+        'state:Read or set player state explicitly (playing|paused|toggle)'
+        'next:Skip to next track with read-back confirmation'
+        'prev:Previous track or restart current track (--restart, --force-prev)'
+        'seek:Read or scrub player position (90, 1:30, 50%, +15, -10)'
+        'volume:Read or set Spotify internal volume (0-100, +N, -N, mute, --fade)'
+        'shuffle:Read or set shuffle mode (on|off|toggle)'
+        'repeat:Read or set repeat mode (on|off|toggle)'
+        'watch:Zero-CPU push event stream via DistributedNotificationCenter (NDJSON with -j)'
+        'wait:Block until playing|paused|stopped|running|quit|track-change|track-end'
+        'alias:Manage friendly URI/URL shortcuts in spotify_aliases.json'
+        'history:Local capped ring log of played tracks'
+        'launch:Launch Spotify.app and wait until scriptable'
+        'quit:Quit Spotify.app cleanly with exit confirmation'
+        'version:Show tool and suite version provenance'
+        'help:Show help for a command'
+    )
+
+    local -a global_opts
+    global_opts=(
+        '(-j --json)'{-j,--json}'[Machine-readable single-line JSON on stdout]'
+        '(-v --verbose)'{-v,--verbose}'[Emit Apple Event timings and diagnostics on stderr]'
+        '(-q --quiet)'{-q,--quiet}'[Suppress non-essential stdout text]'
+        '(-h --help)'{-h,--help}'[Show help]'
+    )
+
+    local -a tx_opts
+    tx_opts=(
+        '(-t --timeout)'{-t,--timeout}'[Read-back timeout in seconds]:seconds:(1 2 3 4 5 10)'
+        '(-n --dry-run)'{-n,--dry-run}'[Preview without making changes]'
+    )
+
+    _arguments -C \
+        $global_opts \
+        '(-V --version)'{-V,--version}'[Show version provenance]' \
+        '1: :->command' \
+        '*:: :->args' && ret=0
+
+    case $state in
+        command)
+            _describe -t commands 'spotify-tool command' subcmds && ret=0
+            ;;
+        args)
+            case $words[1] in
+                status)
+                    _arguments $global_opts \
+                        '(-f --format)'{-f,--format}'[Custom format template]:template:' && ret=0
+                    ;;
+                track|now)
+                    _arguments $global_opts \
+                        '(-f --format)'{-f,--format}'[Custom format template]:template:' \
+                        '(-c --copy)'{-c,--copy}'[Copy field to clipboard]:field:(url uri title artwork)' \
+                        '--open[Open field in default app]:field:(url uri artwork)' && ret=0
+                    ;;
+                play)
+                    _arguments $global_opts $tx_opts \
+                        '(--in --context)'{--in,--context}'[Context playlist/album URI, URL, or alias]:context:_spotify-tool_aliases' \
+                        '--launch[Launch Spotify.app if not running]' \
+                        '1:uri or alias:_spotify-tool_aliases' && ret=0
+                    ;;
+                pause|next|quit)
+                    _arguments $global_opts $tx_opts && ret=0
+                    ;;
+                toggle|playpause)
+                    _arguments $global_opts $tx_opts \
+                        '--launch[Launch Spotify.app if not running]' && ret=0
+                    ;;
+                state)
+                    _arguments $global_opts $tx_opts \
+                        '--launch[Launch Spotify.app if not running]' \
+                        '1:state:(playing paused play pause toggle)' && ret=0
+                    ;;
+                prev|previous)
+                    _arguments $global_opts $tx_opts \
+                        '--restart[Always restart current track from 0:00]' \
+                        '(-f --force-prev --double)'{-f,--force-prev,--double}'[Always skip to previous track]' && ret=0
+                    ;;
+                seek|pos|position)
+                    _arguments $global_opts $tx_opts \
+                        '1:position:(start half +15 -15 +30 -30 50% 0:00)' && ret=0
+                    ;;
+                volume|vol)
+                    _arguments $global_opts $tx_opts \
+                        '--fade[Smoothly ramp volume over duration]:duration:(500ms 1s 1.5s 2s 3s)' \
+                        '1:volume:(0 25 50 75 100 +10 -10 mute unmute toggle-mute)' && ret=0
+                    ;;
+                shuffle|repeat)
+                    _arguments $global_opts $tx_opts \
+                        '--force[Attempt change even if context reports disabled]' \
+                        '1:mode:(on off toggle)' && ret=0
+                    ;;
+                watch)
+                    _arguments $global_opts \
+                        '--initial[Emit current state immediately on startup]' \
+                        '--record-history[Append each new track to local history]' \
+                        '(-f --format)'{-f,--format}'[Custom output format template]:template:' && ret=0
+                    ;;
+                wait)
+                    _arguments $global_opts \
+                        '(-t --timeout)'{-t,--timeout}'[Maximum wait duration]:duration:(10s 30s 1m 5m)' \
+                        '1:condition:(playing paused stopped running quit track-change track-end)' && ret=0
+                    ;;
+                alias|aliases)
+                    local -a alias_cmds
+                    alias_cmds=(
+                        'list:List all saved aliases'
+                        'get:Print URI for an alias'
+                        'set:Save or update an alias'
+                        'rm:Remove an alias'
+                    )
+                    if (( CURRENT == 2 )); then
+                        _describe -t alias-subcmds 'alias subcommand' alias_cmds && ret=0
+                    elif [[ $words[2] == (get|rm|remove|del|delete) && CURRENT == 3 ]]; then
+                        _spotify-tool_aliases && ret=0
+                    fi
+                    ;;
+                history)
+                    _arguments $global_opts \
+                        '(-l --limit)'{-l,--limit}'[Number of entries to show]:count:(10 20 50 100 0)' \
+                        '--record[Record current track into history now]' \
+                        '--clear[Clear local history file]' && ret=0
+                    ;;
+                launch|open)
+                    _arguments $global_opts $tx_opts \
+                        '(-g --background)'{-g,--background}'[Launch Spotify in background]' && ret=0
+                    ;;
+                help)
+                    _describe -t commands 'command' subcmds && ret=0
+                    ;;
+            esac
+            ;;
+    esac
+    return ret
+}
+
+_spotify-tool "$@"

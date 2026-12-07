@@ -1,0 +1,310 @@
+{
+  "tool": "spotify-tool",
+  "controls": [
+    {
+      "name": "spotify-state",
+      "says": "Spotify playback state (playing, paused, or stopped)",
+      "phrases": ["spotify state", "music state", "playback state"],
+      "value": "enum:playing|paused",
+      "values": "playing or paused",
+      "get": ["status", "-j"],
+      "read": "player.state",
+      "set": ["state", "{value}", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "spotify-volume",
+      "says": "Spotify internal sound volume (0 to 100, independent of macOS system volume)",
+      "phrases": ["spotify volume", "music volume"],
+      "value": "percent",
+      "values": "0 to 100 percent",
+      "get": ["volume", "-j"],
+      "read": "player.volume",
+      "set": ["volume", "{value}", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "spotify-position",
+      "says": "Spotify player position within the current track in seconds",
+      "phrases": ["spotify position", "track position", "seek spotify"],
+      "value": "text",
+      "values": "seconds (90), mm:ss (1:30), percent (50%), or relative (+15, -10)",
+      "get": ["seek", "-j"],
+      "read": "player.position_s",
+      "set": ["seek", "{value}", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "spotify-shuffle",
+      "says": "whether Spotify shuffle mode is on or off",
+      "phrases": ["spotify shuffle", "shuffle music"],
+      "value": "on-off",
+      "values": "on or off",
+      "get": ["shuffle", "-j"],
+      "read": "player.shuffling",
+      "set": ["shuffle", "{value}", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "spotify-repeat",
+      "says": "whether Spotify repeat mode is on or off",
+      "phrases": ["spotify repeat", "repeat music"],
+      "value": "on-off",
+      "values": "on or off",
+      "get": ["repeat", "-j"],
+      "read": "player.repeating",
+      "set": ["repeat", "{value}", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "spotify-play-uri",
+      "says": "current Spotify URI, or start playing a track, album, playlist, artist, alias, or '<track> in <context>'",
+      "phrases": ["play spotify uri", "spotify uri", "play on spotify"],
+      "value": "text",
+      "values": "Spotify URI, open.spotify.com URL, saved alias, or '<uri> in <context-uri>'",
+      "get": ["track", "-j"],
+      "read": "track.uri",
+      "set": ["play", "{value}", "-j"],
+      "settle": 4
+    },
+    {
+      "name": "spotify-play",
+      "says": "resume Spotify playback",
+      "phrases": ["play spotify", "resume spotify", "play music"],
+      "do": ["play", "-j"]
+    },
+    {
+      "name": "spotify-pause",
+      "says": "pause Spotify playback",
+      "phrases": ["pause spotify", "pause music", "stop music"],
+      "do": ["pause", "-j"]
+    },
+    {
+      "name": "spotify-toggle",
+      "says": "toggle Spotify between playing and paused",
+      "phrases": ["toggle spotify", "play pause spotify", "playpause"],
+      "do": ["toggle", "-j"]
+    },
+    {
+      "name": "spotify-next",
+      "says": "skip to the next track in Spotify",
+      "phrases": ["next track", "next song", "skip track", "spotify next"],
+      "do": ["next", "-j"]
+    },
+    {
+      "name": "spotify-prev",
+      "says": "go to the previous track or restart the current track in Spotify",
+      "phrases": ["previous track", "previous song", "prev track", "spotify previous"],
+      "do": ["prev", "-j"]
+    },
+    {
+      "name": "spotify-prev-force",
+      "says": "always skip to the previous track in Spotify (even past 3 seconds)",
+      "phrases": ["force previous track", "go back a song"],
+      "do": ["prev", "--force-prev", "-j"]
+    },
+    {
+      "name": "spotify-restart",
+      "says": "restart the current Spotify track from 0:00",
+      "phrases": ["restart track", "restart song", "play from beginning"],
+      "do": ["prev", "--restart", "-j"]
+    },
+    {
+      "name": "spotify-mute",
+      "says": "toggle Spotify internal mute while remembering previous volume",
+      "phrases": ["mute spotify", "unmute spotify", "toggle spotify mute"],
+      "do": ["volume", "toggle-mute", "-j"]
+    },
+    {
+      "name": "spotify-launch",
+      "says": "launch Spotify.app in the background and wait until ready",
+      "phrases": ["launch spotify", "open spotify", "start spotify"],
+      "do": ["launch", "--background", "-j"]
+    },
+    {
+      "name": "spotify-quit",
+      "says": "quit Spotify.app cleanly",
+      "phrases": ["quit spotify", "close spotify"],
+      "do": ["quit", "-j"]
+    },
+    {
+      "name": "spotify-status",
+      "says": "Spotify player summary: state, position, volume, shuffle, and repeat",
+      "phrases": ["spotify status", "music status"],
+      "get": ["status", "-j"],
+      "read": "player",
+      "show": "{state} at {position_fmt} vol {volume}% (shuffle:{shuffling} repeat:{repeating})"
+    },
+    {
+      "name": "spotify-running",
+      "says": "whether Spotify.app is currently running",
+      "phrases": ["is spotify running", "spotify running"],
+      "get": ["status", "-j"],
+      "read": "running"
+    },
+    {
+      "name": "spotify-app-name",
+      "says": "Spotify application name from Standard Suite",
+      "phrases": ["spotify app name"],
+      "get": ["status", "-j"],
+      "read": "player.app_name"
+    },
+    {
+      "name": "spotify-app-version",
+      "says": "installed Spotify.app version string",
+      "phrases": ["spotify version", "spotify app version"],
+      "get": ["status", "-j"],
+      "read": "player.version"
+    },
+    {
+      "name": "spotify-frontmost",
+      "says": "whether Spotify.app is currently the frontmost active application",
+      "phrases": ["is spotify frontmost", "spotify frontmost"],
+      "get": ["status", "-j"],
+      "read": "player.frontmost"
+    },
+    {
+      "name": "spotify-shuffling-enabled",
+      "says": "whether shuffling is permitted in the current Spotify playback context",
+      "phrases": ["spotify shuffling enabled", "can shuffle spotify"],
+      "get": ["status", "-j"],
+      "read": "player.shuffling_enabled"
+    },
+    {
+      "name": "spotify-repeating-enabled",
+      "says": "whether repeating is permitted in the current Spotify playback context",
+      "phrases": ["spotify repeating enabled", "can repeat spotify"],
+      "get": ["status", "-j"],
+      "read": "player.repeating_enabled"
+    },
+    {
+      "name": "spotify-track",
+      "says": "currently playing Spotify track summary (title, artist, album, duration)",
+      "phrases": ["current track", "what is playing", "now playing", "spotify track"],
+      "get": ["track", "-j"],
+      "read": "track",
+      "show": "{name} by {artist} ({album}) [{duration_fmt}]"
+    },
+    {
+      "name": "spotify-track-id",
+      "says": "Spotify track ID (sdef: id of current track)",
+      "phrases": ["spotify track id", "current track id"],
+      "get": ["track", "-j"],
+      "read": "track.id"
+    },
+    {
+      "name": "spotify-track-spotify-url",
+      "says": "Spotify track raw sdef spotify url",
+      "phrases": ["spotify track raw url"],
+      "get": ["track", "-j"],
+      "read": "track.spotify_url"
+    },
+    {
+      "name": "spotify-track-url",
+      "says": "canonical open.spotify.com HTTPS URL of the current track",
+      "phrases": ["spotify track url", "track link", "song link"],
+      "get": ["track", "-j"],
+      "read": "track.url"
+    },
+    {
+      "name": "spotify-track-name",
+      "says": "title of the current Spotify track",
+      "phrases": ["track name", "song title", "song name"],
+      "get": ["track", "-j"],
+      "read": "track.name"
+    },
+    {
+      "name": "spotify-track-artist",
+      "says": "artist of the current Spotify track",
+      "phrases": ["track artist", "who is playing", "current artist"],
+      "get": ["track", "-j"],
+      "read": "track.artist"
+    },
+    {
+      "name": "spotify-track-album",
+      "says": "album title of the current Spotify track",
+      "phrases": ["track album", "current album"],
+      "get": ["track", "-j"],
+      "read": "track.album"
+    },
+    {
+      "name": "spotify-track-album-artist",
+      "says": "album artist of the current Spotify track",
+      "phrases": ["album artist", "track album artist"],
+      "get": ["track", "-j"],
+      "read": "track.album_artist"
+    },
+    {
+      "name": "spotify-track-duration-ms",
+      "says": "duration of the current Spotify track in milliseconds",
+      "phrases": ["track duration milliseconds", "song length ms"],
+      "get": ["track", "-j"],
+      "read": "track.duration_ms"
+    },
+    {
+      "name": "spotify-track-duration",
+      "says": "duration of the current Spotify track in seconds",
+      "phrases": ["track duration", "song length"],
+      "get": ["track", "-j"],
+      "read": "track.duration_s"
+    },
+    {
+      "name": "spotify-track-number",
+      "says": "track index of the current song on its album",
+      "phrases": ["track number"],
+      "get": ["track", "-j"],
+      "read": "track.track_number"
+    },
+    {
+      "name": "spotify-disc-number",
+      "says": "disc number of the current Spotify track",
+      "phrases": ["disc number"],
+      "get": ["track", "-j"],
+      "read": "track.disc_number"
+    },
+    {
+      "name": "spotify-played-count",
+      "says": "played count reported by Spotify for the current track",
+      "phrases": ["track played count", "play count"],
+      "get": ["track", "-j"],
+      "read": "track.played_count"
+    },
+    {
+      "name": "spotify-starred",
+      "says": "legacy starred boolean reported by Spotify for the current track (null if unsupported)",
+      "phrases": ["is track starred", "spotify starred"],
+      "get": ["track", "-j"],
+      "read": "track.starred"
+    },
+    {
+      "name": "spotify-popularity",
+      "says": "legacy popularity score (0 to 100) for the current track (null on modern Spotify builds)",
+      "phrases": ["track popularity", "spotify popularity"],
+      "get": ["track", "-j"],
+      "read": "track.popularity"
+    },
+    {
+      "name": "spotify-artwork-url",
+      "says": "HTTPS album artwork image URL of the current Spotify track",
+      "phrases": ["artwork url", "album art", "cover art"],
+      "get": ["track", "-j"],
+      "read": "track.artwork_url"
+    },
+    {
+      "name": "spotify-aliases",
+      "says": "saved Spotify URI and playlist aliases",
+      "phrases": ["spotify aliases", "saved playlists"],
+      "get": ["alias", "list", "-j"],
+      "read": "aliases.*",
+      "show": "{name} -> {uri}"
+    },
+    {
+      "name": "spotify-history",
+      "says": "recent locally recorded Spotify tracks",
+      "phrases": ["spotify history", "recent songs", "recently played"],
+      "get": ["history", "--limit", "10", "-j"],
+      "read": "history.*",
+      "show": "{at} {name} by {artist} ({uri})"
+    }
+  ]
+}

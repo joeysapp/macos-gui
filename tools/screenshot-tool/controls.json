@@ -1,0 +1,17 @@
+{
+  "tool": "screenshot-tool",
+  "controls": [
+    {
+      "name": "screenshot",
+      "says": "take a screenshot of the main screen and save it to Desktop",
+      "phrases": ["screenshot", "take screenshot", "capture screen"],
+      "do": ["capture", "--screen", "-j"]
+    },
+    {
+      "name": "screenshot-all",
+      "says": "take a screenshot of every connected display",
+      "phrases": ["screenshot all displays", "capture all screens"],
+      "do": ["capture", "--display", "all", "-j"]
+    }
+  ]
+}

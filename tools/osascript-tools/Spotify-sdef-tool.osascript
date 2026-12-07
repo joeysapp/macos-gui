@@ -1,0 +1,160 @@
+(*
+         Writing out useful information from spotify
+*)
+
+-- https://developer.apple.com/library/archive/documentation/AppleScript/Conceptual/AppleScriptLangGuide/reference/ASLR_operators.html
+-- https://developer.apple.com/library/archive/documentation/LanguagesUtilities/Conceptual/MacAutomationScriptingGuide/ReadandWriteFiles.html
+
+-- https://alvinalexander.com/blog/post/mac-os-x/applescript-basic-list-manipulation/
+-- https://alvinalexander.com/blog/post/mac-os-x/applescript-list-examples/
+
+-- https://stackoverflow.com/questions/32934171/writing-onto-a-csv-column-on-applescript
+-- https://stackoverflow.com/questions/10097819/writing-a-list-to-csv-using-applescript
+-- https://stackoverflow.com/questions/66977277/set-a-variable-based-on-output-from-applescript-function
+
+-- Setup
+-- [todo] Is this slowing the script down?
+tell application "Finder"
+     set currentPath to container of (path to me) as alias
+end tell
+
+set tsScript to (currentPath, "current-timestamp.applescript") as text
+set timestamp to (run script file tsScript)
+
+-- Track info
+tell application "Spotify"
+	set spotify_track_id to id of current track
+	set track_name to name of current track
+	set artist_name to artist of current track
+	set album_name to album of current track
+	set track_duration to duration of current track
+	set track_popularity to popularity of current track
+	set play_count to played count of current track
+        set track_starred to false
+	try
+		set track_starred to starred of current track as boolean
+	end try
+	set artwork_url to artwork url of current track
+end tell
+
+-- App info
+tell application "Spotify"
+     set player_state to player state
+     set spotify_track_id to id of current track
+     set track_duration to duration of current track
+     set player_position to player position
+     set sound_volume to sound volume
+     set repeating_enabled to repeating enabled
+     set _repeating to repeating
+     set shuffling_enabled to shuffling enabled
+     set _shuffling to shuffling
+     set _version to version
+end tell
+
+-- Join the path and csv with normal : delimeters
+set infoFile  to (currentPath, "data", ":", "spotify-track-info.csv") as text
+set mapFile to (currentPath, "data", ":", "spotify-track-map.csv") as text
+set appFile to (currentPath, "data", ":", "spotify-app-info.csv") as text
+
+-- Set delimeters for CSV
+set {TID, text item delimiters} to {text item delimiters, "\",\""}
+set infoCsv to ("\"", timestamp, spotify_track_id, artist_name,album_name,track_name,track_duration, track_popularity, play_count, track_starred, artwork_url, "\"") as text
+set mapCsv to ("\"", spotify_track_id,artist_name,album_name,track_name, "\"") as text
+set appCsv to ("\"",timestamp,player_state,spotify_track_id,track_duration,player_position,sound_volume,repeating_enabled,_repeating,shuffling_enabled,_shuffling, _version, "\"") as text
+
+-- Add newlines to strings
+set {TID, text item delimiters} to {text item delimiters, ""}
+set infoCsv to (infoCsv, "\n") as text
+set mapCsv to (mapCsv, "\n") as text
+set appCsv to (appCsv, "\n") as text
+
+-- Do not enter duplicate entries into map/info files    
+set currentMap to readFrom(mapFile, "\n") as list
+set seenTrack to false
+set {TID, text item delimiters} to {text item delimiters, "\",\""}
+repeat with entry in currentMap as list
+       set cols to every text item of entry
+       set _spotify_track_id to item 1 of cols
+       if _spotify_track_id equals spotify_track_id then set seenTrack to true
+end repeat
+
+-- Write to files
+if not seenTrack then set res2 to writeTo(mapFile, mapCsv, text, true)
+if not seenTrack then set res1 to writeTo(infoFile, infoCsv, text, true)
+set res3 to writeTo(appFile, appCsv, text, false)
+
+
+
+
+-- Utilities
+on readFrom(theFile, theDelimiter)
+   set theFile to theFile as string
+   return read file theFile using delimiter {theDelimiter}
+end readFrom
+
+on writeTo(targetFile, theData, dataType, apendData)
+    -- targetFile is the path to the file you want to write
+    -- theData is the data you want in the file.
+    -- dataType is the data type of theData and it can be text, list, record etc.
+    -- apendData is true to append theData to the end of the current contents of the file or false to overwrite it
+    try
+        set openFile to open for access file targetFile with write permission
+        if apendData is false then set eof of openFile to 0
+        write theData to openFile starting at eof as dataType
+        close access openFile
+        return true
+    on error
+        try
+            close access file targetFile
+        end try
+        return false
+    end try
+end writeTo
+
+
+-- [src] https://gist.github.com/zfarbp/581ce7e50a1b5740b4d31f007cac87fb
+-- /Applications/Spotify.app/Contents/Resources/Spotify.sdef
+
+-- -- read-only
+-- osascript -e 'tell application "Spotify" to player state'                  # stopped,playing,paused
+-- osascript -e 'tell application "Spotify" to current track'                 # The current playing track.
+-- osascript -e 'tell application "Spotify" to artwork url of current track'  # Image data in TIFF format.
+-- osascript -e 'tell application "Spotify" to artist of current track'       # The artist of the track.
+-- osascript -e 'tell application "Spotify" to album of current track'        # The album of the track.
+-- osascript -e 'tell application "Spotify" to disc number of current track'  # The disc number of the track.
+-- osascript -e 'tell application "Spotify" to duration of current track'     # The length of the track in seconds.
+-- osascript -e 'tell application "Spotify" to played count of current track' # The number of times this track has been played.
+-- osascript -e 'tell application "Spotify" to track number of current track' # The index of the track in its album.
+-- osascript -e 'tell application "Spotify" to starred of current track'      # Is the track starred?
+-- osascript -e 'tell application "Spotify" to popularity of current track'   # How popular is this track? 0-100
+-- osascript -e 'tell application "Spotify" to id of current track'           # The ID of the item.
+-- osascript -e 'tell application "Spotify" to name of current track'         # The name of the track.
+-- osascript -e 'tell application "Spotify" to artwork of current track'      # The track s album cover.
+-- osascript -e 'tell application "Spotify" to album artist of current track' # That album artist of the track.
+-- osascript -e 'tell application "Spotify" to spotify url of current track'  # The URL of the track.
+-- osascript -e 'tell application "Spotify" to player position'               # Position of current track.
+-- 
+-- # read/write
+-- osascript -e 'tell application "Spotify" to player position'   # The player s position within the currently playing track in seconds.
+-- osascript -e 'tell application "Spotify" to set player position to 20'
+-- osascript -e 'tell application "Spotify" to repeating enabled' # Is repeating enabled in the current playback context?
+-- osascript -e 'tell application "Spotify" to set repeating enabled to true'
+-- osascript -e 'tell application "Spotify" to repeating'         # Is repeating on or off?
+-- osascript -e 'tell application "Spotify" to set repeating to true'
+-- osascript -e 'tell application "Spotify" to shuffling enabled' # Is shuffling enabled in the current playback context?
+-- osascript -e 'tell application "Spotify" to shuffling'         # Is shuffling on or off?
+-- osascript -e 'tell application "Spotify" to sound volume'      # The sound output volume (0 = minimum, 100 = maximum)
+-- osascript -e 'tell application "Spotify" to set sound volume to 50'
+-- 
+-- # commands
+-- osascript -e 'tell application "Spotify" to next track'
+-- osascript -e 'tell application "Spotify" to previous track'
+-- osascript -e 'tell application "Spotify" to playpause'
+-- osascript -e 'tell application "Spotify" to pause'
+-- osascript -e 'tell application "Spotify" to play'
+-- osascript -e 'tell application "Spotify" to play track "spotify:track:7IjFVDzHNxAAWoMwl2XRm5"'
+-- osascript -e 'tell application "Spotify" to play track "spotify:playlist:3pCz4zMeSm7yIU7fslKih1"'
+-- 
+-- # read-only
+-- osascript -e 'tell application "Spotify" to name'      # The name of the application.
+-- osascript -e 'tell application "Spotify" to version'   # The version of the application.

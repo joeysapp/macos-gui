@@ -1,0 +1,42 @@
+{
+  "tool": "spaces-tool",
+  "controls": [
+    {
+      "name": "space",
+      "says": "the active Space on the current display (1-based index)",
+      "phrases": ["space", "desktop", "workspace"],
+      "value": "text",
+      "values": "1-based space number, next, prev, or back",
+      "get": ["current", "-j"],
+      "read": "space.index",
+      "set": ["switch", "{value}", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "spaces",
+      "says": "every display and its Spaces with window counts",
+      "phrases": ["spaces", "all spaces", "desktops"],
+      "get": ["list", "--no-windows", "-j"],
+      "read": "displays.*.spaces.*",
+      "show": "Space {index} ({type}, {window_count} windows)"
+    },
+    {
+      "name": "next-space",
+      "says": "switch to the next Space to the right",
+      "phrases": ["next space", "space right"],
+      "do": ["switch", "next", "-j"]
+    },
+    {
+      "name": "prev-space",
+      "says": "switch to the previous Space to the left",
+      "phrases": ["previous space", "prev space", "space left"],
+      "do": ["switch", "prev", "-j"]
+    },
+    {
+      "name": "last-space",
+      "says": "switch back to the previously active Space",
+      "phrases": ["last space", "previous workspace", "switch back"],
+      "do": ["switch", "back", "-j"]
+    }
+  ]
+}

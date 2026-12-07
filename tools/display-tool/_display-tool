@@ -1,0 +1,105 @@
+#compdef display-tool
+
+# Zsh completion for display-tool.
+# Displays are queried live from `display-tool list -j`.
+
+_display-tool_displays() {
+    local tool=${commands[display-tool]}
+    local -a items
+    items=('main:Primary display')
+    if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
+        local json line
+        json=$("$tool" list -j 2>/dev/null)
+        while IFS= read -r line; do
+            [[ -n $line ]] && items+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    for d in json.loads(sys.stdin.read()):
+        name = d.get("name", "").replace(":", "\\:")
+        res = f"{d.get(\"logicalWidth\",0)}x{d.get(\"logicalHeight\",0)}"
+        print(f"{d[\"index\"]}:{name} ({res})")
+        if d.get("uuid"):
+            print(f"{d[\"uuid\"]}:{name} (UUID)")
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null)
+    else
+        items+=('0:Display 0' '1:Display 1')
+    fi
+    _describe -t displays 'display' items
+}
+
+_display-tool() {
+    local curcontext="$curcontext" state line ret=1
+    typeset -A opt_args
+
+    local -a subcmds
+    subcmds=(
+        'list:List all online displays, IDs, UUIDs, resolutions, and modes'
+        'status:Alias for list'
+        'mirror:Mirror secondary/AirPlay display to master display'
+        'extend:Set secondary display to extended desktop (unmirror)'
+        'toggle:Toggle display between mirrored and extended'
+        'resolutions:List supported resolutions and refresh rates for a display'
+        'resolution:Set display resolution and refresh rate (e.g. 1920x1080 60)'
+        'version:Show tool and suite version provenance'
+        'help:Show help for a command'
+    )
+
+    local -a global_opts tx_opts
+    global_opts=(
+        '(-j --json)'{-j,--json}'[Machine-readable JSON on stdout]'
+        '(-v --verbose)'{-v,--verbose}'[Emit diagnostics to stderr]'
+        '(-q --quiet)'{-q,--quiet}'[Suppress non-essential stdout output]'
+        '(-h --help)'{-h,--help}'[Show help]'
+    )
+    tx_opts=(
+        '(-n --dry-run)'{-n,--dry-run}'[Preview changes without applying]'
+        '(-t --timeout)'{-t,--timeout}'[Read-back timeout in seconds (default 3.0)]:seconds:(1 2 3 5)'
+    )
+
+    _arguments -C \
+        $global_opts \
+        '(-V --version)'{-V,--version}'[Show version provenance]' \
+        '1: :->command' \
+        '*:: :->args' && ret=0
+
+    case $state in
+        command)
+            _describe -t commands 'display-tool command' subcmds && ret=0
+            ;;
+        args)
+            case $words[1] in
+                list|status)
+                    _arguments $global_opts && ret=0
+                    ;;
+                mirror)
+                    _arguments $global_opts $tx_opts \
+                        '1::target display:_display-tool_displays' \
+                        '2::master display:_display-tool_displays' && ret=0
+                    ;;
+                extend|unmirror|toggle|toggle-mirror)
+                    _arguments $global_opts $tx_opts \
+                        '1::target display:_display-tool_displays' && ret=0
+                    ;;
+                resolutions|modes)
+                    _arguments $global_opts \
+                        '1::target display:_display-tool_displays' && ret=0
+                    ;;
+                resolution|mode|res)
+                    _arguments $global_opts $tx_opts \
+                        '1::display or WxH:_display-tool_displays' \
+                        '2::resolution (WxH):(1920x1080 2560x1440 3840x2160)' \
+                        '3::refresh rate (Hz):(60 120 144)' && ret=0
+                    ;;
+                help)
+                    _describe -t commands 'command' subcmds && ret=0
+                    ;;
+            esac
+            ;;
+    esac
+    return ret
+}
+
+_display-tool "$@"
