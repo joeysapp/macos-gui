@@ -1,5 +1,7 @@
+# Built binaries
+tools/*-tool/*-tool
+
 tmp
-bin
 
 .DS_Store
 node_modules
