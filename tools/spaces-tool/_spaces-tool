@@ -205,8 +205,9 @@ _spaces-tool() {
                     _arguments $global_opts \
                         '(-d --display)'{-d,--display}'[Filter by display]:display:_spaces-tool_displays' \
                         '(-s --space)'{-s,--space}'[Filter by Space]:space:_spaces-tool_spaces' \
-                        '(-a --app)'{-a,--app}'[Filter by app name or bundle ID]:app:_spaces-tool_apps' \
-                        '--title[Filter by window title substring]:substring:' \
+                        '(-a --app)'{-a,--app}'[Filter by app name/bundle ID (string, glob, or regex)]:app:_spaces-tool_apps' \
+                        '--title[Filter by window title (string, glob, or regex)]:pattern:' \
+                        '--regex[Treat --app and --title patterns as regular expressions]' \
                         '--onscreen[Only currently onscreen windows]' \
                         '--all-windows[Include background/helper layer-0 windows]' && ret=0
                     ;;
@@ -217,7 +218,12 @@ _spaces-tool() {
                     ;;
                 move|move-window)
                     _arguments $global_opts $tx_opts \
-                        '--title[Narrow window match by title substring]:substring:' \
+                        '(-a --app)'{-a,--app}'[Batch: move all windows matching app name/bundle ID (string, glob, or regex)]:app:_spaces-tool_apps' \
+                        '--title[Narrow window match by title (string, glob, or regex)]:pattern:' \
+                        '--all[Batch: move all matching windows]' \
+                        '--regex[Treat window/--app/--title patterns as regular expressions]' \
+                        '--from-space[Batch: select source windows currently on this Space]:space:_spaces-tool_spaces' \
+                        '(-d --display)'{-d,--display}'[Scope batch selection to one display]:display:_spaces-tool_displays' \
                         '(-p --position -s --space --follow)'{-p,--position}'[Placement on the other display]:mode:((fit\:"Proportional position clamped to display (default)" center\:"Center on target display" keep\:"Preserve relative offset" maximize\:"Fill target visible frame"))' \
                         '(-s --space --follow)--raise[Raise and focus window after moving to another display]' \
                         '(-s --space -p --position --raise 2)'{-s,--space}'[Move to this Space of the window'\''s display (fragile: private SkyLight API)]:space:_spaces-tool_move_spaces' \

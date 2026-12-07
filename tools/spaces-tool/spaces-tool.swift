@@ -943,13 +943,111 @@ func resolveSpace(_ query: String, displayFilter: DisplayEntry?, in snap: Snapsh
     fail("space '\(query)' not found. Use 1-based index, 'next', 'prev', 'back', 'id:<space_id>', or UUID.", code: ExitCode.failed)
 }
 
-func resolveWindow(_ query: String, titleFilter: String?, in snap: Snapshot) -> WindowEntry {
+// MARK: - Wildcard / Glob / Regex Pattern Matching
+
+struct StringMatcher {
+    enum Kind {
+        case matchAll
+        case regex(NSRegularExpression)
+        case plain(String)
+    }
+
+    let raw: String
+    let kind: Kind
+    let isExplicitPattern: Bool
+
+    static func compile(_ raw: String, forceRegex: Bool = false, stripAppSuffix: Bool = false) -> StringMatcher {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !forceRegex && (trimmed == "*" || trimmed == "{*}") {
+            return StringMatcher(raw: trimmed, kind: .matchAll, isExplicitPattern: true)
+        }
+        var regexBody: String? = nil
+        if forceRegex {
+            regexBody = trimmed
+        } else if trimmed.lowercased().hasPrefix("re:") {
+            regexBody = String(trimmed.dropFirst(3))
+        } else if trimmed.count >= 2 && trimmed.hasPrefix("/") {
+            if trimmed.hasSuffix("/i") && trimmed.count >= 3 {
+                regexBody = String(trimmed.dropFirst().dropLast(2))
+            } else if trimmed.hasSuffix("/") {
+                regexBody = String(trimmed.dropFirst().dropLast())
+            }
+        }
+        if let body = regexBody {
+            guard !body.isEmpty else { fail("empty regex pattern '\(raw)'", code: ExitCode.usage) }
+            guard let re = try? NSRegularExpression(pattern: body, options: [.caseInsensitive]) else {
+                fail("invalid regex pattern '\(raw)'", code: ExitCode.usage)
+            }
+            return StringMatcher(raw: trimmed, kind: .regex(re), isExplicitPattern: true)
+        }
+        if trimmed.contains("*") || trimmed.contains("?") {
+            var escaped = "^"
+            for ch in trimmed {
+                switch ch {
+                case "*": escaped += ".*"
+                case "?": escaped += "."
+                default: escaped += NSRegularExpression.escapedPattern(for: String(ch))
+                }
+            }
+            escaped += "$"
+            guard let re = try? NSRegularExpression(pattern: escaped, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+                fail("invalid wildcard pattern '\(raw)'", code: ExitCode.usage)
+            }
+            return StringMatcher(raw: trimmed, kind: .regex(re), isExplicitPattern: true)
+        }
+        var lower = trimmed.lowercased()
+        if stripAppSuffix && lower.hasSuffix(".app") {
+            lower = String(lower.dropLast(4))
+        }
+        return StringMatcher(raw: trimmed, kind: .plain(lower), isExplicitPattern: false)
+    }
+
+    func matches(_ candidate: String) -> Bool {
+        switch kind {
+        case .matchAll:
+            return true
+        case .regex(let re):
+            let range = NSRange(candidate.startIndex..., in: candidate)
+            return re.firstMatch(in: candidate, options: [], range: range) != nil
+        case .plain(let needle):
+            return candidate.lowercased().contains(needle)
+        }
+    }
+
+    func matchesExact(_ candidate: String) -> Bool {
+        switch kind {
+        case .matchAll: return true
+        case .regex: return matches(candidate)
+        case .plain(let needle): return candidate.lowercased() == needle
+        }
+    }
+}
+
+func isAllKeyword(_ s: String) -> Bool {
+    let t = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return t == "*" || t == "{*}" || t == "all"
+}
+
+func deduplicateWindows(_ wins: [WindowEntry]) -> [WindowEntry] {
+    var seen: Set<UInt32> = []
+    var out: [WindowEntry] = []
+    out.reserveCapacity(wins.count)
+    for w in wins {
+        if seen.insert(w.wid).inserted {
+            out.append(w)
+        }
+    }
+    return out
+}
+
+func resolveWindow(_ query: String, titleFilter: String?, forceRegex: Bool = false, in snap: Snapshot) -> WindowEntry {
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
     let lower = q.lowercased()
     var candidates = snap.allWindows
 
-    if let tf = titleFilter?.lowercased(), !tf.isEmpty {
-        candidates = candidates.filter { $0.title.lowercased().contains(tf) }
+    if let tf = titleFilter, !tf.isEmpty {
+        let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
+        candidates = candidates.filter { tm.matches($0.title) }
     }
 
     if lower == "focused" || lower == "front" || lower == "frontmost" {
@@ -961,26 +1059,26 @@ func resolveWindow(_ query: String, titleFilter: String?, in snap: Snapshot) -> 
     }
 
     // Numeric window ID
-    if let wid = UInt32(q) {
+    if !forceRegex, let wid = UInt32(q) {
         if let w = candidates.first(where: { $0.wid == wid }) { return w }
-        // Also search with all-windows if user passed an explicit wid
         let fullSnap = takeSnapshot(includeAllWindows: true)
         if let w = fullSnap.allWindows.first(where: { $0.wid == wid }) { return w }
         fail("window id \(wid) not found", code: ExitCode.failed)
     }
 
-    // Match by app name (prefer exact app name, then onscreen, then substring)
-    let appQuery = lower.hasSuffix(".app") ? String(lower.dropLast(4)) : lower
-    let exactApp = candidates.filter { $0.app.lowercased() == appQuery }
-    if !exactApp.isEmpty {
-        if let on = exactApp.first(where: { $0.onscreen }) { return on }
-        return exactApp[0]
+    let matcher = StringMatcher.compile(q, forceRegex: forceRegex, stripAppSuffix: true)
+    if !matcher.isExplicitPattern {
+        let exactApp = candidates.filter { matcher.matchesExact($0.app) }
+        if !exactApp.isEmpty {
+            if let on = exactApp.first(where: { $0.onscreen }) { return on }
+            return exactApp[0]
+        }
     }
 
     let subApp = candidates.filter {
-        $0.app.lowercased().contains(appQuery) ||
-        ($0.bundleId?.lowercased().contains(appQuery) ?? false) ||
-        $0.title.lowercased().contains(appQuery)
+        matcher.matches($0.app) ||
+        ($0.bundleId.map { matcher.matches($0) } ?? false) ||
+        matcher.matches($0.title)
     }
     if !subApp.isEmpty {
         if let on = subApp.first(where: { $0.onscreen }) { return on }
@@ -988,6 +1086,67 @@ func resolveWindow(_ query: String, titleFilter: String?, in snap: Snapshot) -> 
     }
 
     fail("no window matching '\(query)' found. Run '\(TOOL_NAME) windows' to list available windows.", code: ExitCode.failed)
+}
+
+func resolveWindowsBatch(query: String?, appFilter: String?, titleFilter: String?,
+                         displayFilter: DisplayEntry?, fromSpaceID: UInt64?,
+                         forceRegex: Bool, in snap: Snapshot) -> [WindowEntry] {
+    var candidates = snap.allWindows
+    if let d = displayFilter {
+        candidates = candidates.filter { $0.displayUUID == d.uuid }
+    }
+    if let sid = fromSpaceID {
+        candidates = candidates.filter { $0.spaceID == sid }
+    }
+    if let af = appFilter, !af.isEmpty {
+        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
+        if !am.isExplicitPattern {
+            let exact = candidates.filter { am.matchesExact($0.app) }
+            if !exact.isEmpty {
+                candidates = exact
+            } else {
+                candidates = candidates.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
+            }
+        } else {
+            candidates = candidates.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
+        }
+    }
+    if let tf = titleFilter, !tf.isEmpty {
+        let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
+        candidates = candidates.filter { tm.matches($0.title) }
+    }
+    if let q = query, !q.isEmpty, !isAllKeyword(q) {
+        let lower = q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "focused" || lower == "front" || lower == "frontmost" {
+            if let front = candidates.first(where: { $0.onscreen && $0.isFrontmostApp })
+                ?? candidates.first(where: { $0.onscreen }) {
+                return [front]
+            }
+            return []
+        }
+        if !forceRegex, let wid = UInt32(lower) {
+            if let w = candidates.first(where: { $0.wid == wid }) { return [w] }
+            let fullSnap = takeSnapshot(includeAllWindows: true)
+            if let w = fullSnap.allWindows.first(where: { $0.wid == wid }) { return [w] }
+            return []
+        }
+        let qm = StringMatcher.compile(q, forceRegex: forceRegex, stripAppSuffix: true)
+        if !qm.isExplicitPattern {
+            let exact = candidates.filter { qm.matchesExact($0.app) }
+            if !exact.isEmpty {
+                candidates = exact
+            } else {
+                candidates = candidates.filter {
+                    qm.matches($0.app) || ($0.bundleId.map { qm.matches($0) } ?? false) || qm.matches($0.title)
+                }
+            }
+        } else {
+            candidates = candidates.filter {
+                qm.matches($0.app) || ($0.bundleId.map { qm.matches($0) } ?? false) || qm.matches($0.title)
+            }
+        }
+    }
+    return deduplicateWindows(candidates)
 }
 
 // MARK: - Symbolic Hotkeys & Dock-Synchronized Space Switching
@@ -1451,6 +1610,7 @@ func cmdWindows(_ args: [String]) {
     var titleFilter: String? = nil
     var onscreenOnly = false
     var allWindows = false
+    var forceRegex = false
 
     var i = 0
     while i < args.count {
@@ -1472,6 +1632,8 @@ func cmdWindows(_ args: [String]) {
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
+        case "--regex":
+            forceRegex = true
         case "--onscreen":
             onscreenOnly = true
         case "--all-windows":
@@ -1496,12 +1658,13 @@ func cmdWindows(_ args: [String]) {
     var wins = snap.allWindows
     if let d = dispFilter { wins = wins.filter { $0.displayUUID == d.uuid } }
     if let sid = spaceIDFilter { wins = wins.filter { $0.spaceID == sid } }
-    if let af = appFilter?.lowercased() {
-        let q = af.hasSuffix(".app") ? String(af.dropLast(4)) : af
-        wins = wins.filter { $0.app.lowercased().contains(q) || ($0.bundleId?.lowercased().contains(q) ?? false) }
+    if let af = appFilter {
+        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
+        wins = wins.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
     }
-    if let tf = titleFilter?.lowercased() {
-        wins = wins.filter { $0.title.lowercased().contains(tf) }
+    if let tf = titleFilter {
+        let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
+        wins = wins.filter { tm.matches($0.title) }
     }
     if onscreenOnly {
         wins = wins.filter { $0.onscreen }
@@ -1591,9 +1754,50 @@ func cmdSwitch(_ args: [String]) {
     }
 }
 
+func computeDisplayMoveBounds(win: WindowEntry, srcDisp: DisplayEntry, dstDisp: DisplayEntry, effectivePos: String) -> RectBox {
+    let vf = dstDisp.visibleFrame
+    var newW = win.bounds.width
+    var newH = win.bounds.height
+    var newX = vf.x
+    var newY = vf.y
+
+    switch effectivePos {
+    case "maximize":
+        newX = vf.x
+        newY = vf.y
+        newW = vf.width
+        newH = vf.height
+    case "center":
+        newW = min(newW, vf.width)
+        newH = min(newH, vf.height)
+        newX = vf.x + (vf.width - newW) / 2.0
+        newY = vf.y + (vf.height - newH) / 2.0
+    case "keep":
+        let relX = win.bounds.x - srcDisp.visibleFrame.x
+        let relY = win.bounds.y - srcDisp.visibleFrame.y
+        newX = vf.x + relX
+        newY = vf.y + relY
+    default: // "fit"
+        newW = min(newW, vf.width)
+        newH = min(newH, vf.height)
+        let srcSpanX = max(1.0, srcDisp.visibleFrame.width - win.bounds.width)
+        let srcSpanY = max(1.0, srcDisp.visibleFrame.height - win.bounds.height)
+        let fracX = min(1.0, max(0.0, (win.bounds.x - srcDisp.visibleFrame.x) / srcSpanX))
+        let fracY = min(1.0, max(0.0, (win.bounds.y - srcDisp.visibleFrame.y) / srcSpanY))
+        newX = vf.x + fracX * max(0.0, vf.width - newW)
+        newY = vf.y + fracY * max(0.0, vf.height - newH)
+    }
+    return RectBox(x: round(newX), y: round(newY), width: round(newW), height: round(newH))
+}
+
 func cmdMove(_ args: [String]) {
     helpTopic = "move"
+    var appFilter: String? = nil
     var titleFilter: String? = nil
+    var displayFilterQuery: String? = nil
+    var fromSpaceQuery: String? = nil
+    var selectAll = false
+    var forceRegex = false
     var positionMode: String? = nil
     var raiseWindow = false
     var timeout = 3.0
@@ -1606,10 +1810,26 @@ func cmdMove(_ args: [String]) {
     while i < args.count {
         let a = args[i]
         switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
         case "--title":
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
+        case "-d", "--display":
+            i += 1
+            guard i < args.count else { fail("--display requires a value", code: ExitCode.usage) }
+            displayFilterQuery = args[i]
+        case "--from-space":
+            i += 1
+            guard i < args.count else { fail("--from-space requires a Space", code: ExitCode.usage) }
+            fromSpaceQuery = args[i]
+        case "--all":
+            selectAll = true
+        case "--regex":
+            forceRegex = true
         case "-s", "--space":
             i += 1
             guard i < args.count, !args[i].trimmingCharacters(in: .whitespaces).isEmpty else {
@@ -1644,29 +1864,71 @@ func cmdMove(_ args: [String]) {
     }
 
     if let sq = spaceQuery {
-        guard !positional.isEmpty else { fail("move requires a <window>", code: ExitCode.usage) }
-        guard positional.count == 1 else {
+        let hasSelector = !positional.isEmpty || appFilter != nil || selectAll || fromSpaceQuery != nil
+        guard hasSelector else {
+            fail("move requires a <window> (or '*', 'all', --all, --app <pattern>, or --from-space <space>)", code: ExitCode.usage)
+        }
+        guard positional.count <= 1 else {
             fail("move --space takes a <window> and no <display>: it moves the window between the Spaces of its own display (run 'move <window> <display>' first to change display)", code: ExitCode.usage)
         }
         if positionMode != nil { fail("--position places a window on another display; it doesn't apply with --space", code: ExitCode.usage) }
         if raiseWindow { fail("--raise applies to moves between displays; with --space use --follow", code: ExitCode.usage) }
-        cmdMoveToSpace(windowQuery: positional[0], titleFilter: titleFilter, spaceQuery: sq, follow: follow,
-                       timeout: timeout, dryRun: dryRun)
+
+        let posQuery = positional.first
+        let posIsBatch = posQuery.map { isAllKeyword($0) || StringMatcher.compile($0, forceRegex: forceRegex, stripAppSuffix: true).isExplicitPattern } ?? false
+        let isBatch = selectAll || appFilter != nil || fromSpaceQuery != nil || forceRegex || posIsBatch
+
+        if isBatch {
+            cmdMoveToSpaceBatch(query: posQuery, appFilter: appFilter, titleFilter: titleFilter,
+                                displayFilterQuery: displayFilterQuery, fromSpaceQuery: fromSpaceQuery,
+                                forceRegex: forceRegex, spaceQuery: sq, follow: follow,
+                                timeout: timeout, dryRun: dryRun)
+        } else {
+            cmdMoveToSpace(windowQuery: posQuery!, titleFilter: titleFilter, spaceQuery: sq, follow: follow,
+                           timeout: timeout, dryRun: dryRun)
+        }
         return
     }
     if follow { fail("--follow needs --space", code: ExitCode.usage) }
 
-    guard positional.count == 2 else {
-        fail("move requires <window> and <display>, or <window> --space <space>", code: ExitCode.usage)
+    let hasBatchFlags = selectAll || appFilter != nil || fromSpaceQuery != nil
+    let winQuery: String?
+    let dstDisplayQuery: String
+    if hasBatchFlags {
+        if positional.count == 1 {
+            winQuery = nil
+            dstDisplayQuery = positional[0]
+        } else if positional.count == 2 {
+            winQuery = positional[0]
+            dstDisplayQuery = positional[1]
+        } else {
+            fail("move requires <display> (e.g. 'move --app Terminal next' or 'move <window> <display>')", code: ExitCode.usage)
+        }
+    } else {
+        guard positional.count == 2 else {
+            fail("move requires <window> and <display>, or <window> --space <space>", code: ExitCode.usage)
+        }
+        winQuery = positional[0]
+        dstDisplayQuery = positional[1]
+    }
+
+    let posIsBatch = winQuery.map { isAllKeyword($0) || StringMatcher.compile($0, forceRegex: forceRegex, stripAppSuffix: true).isExplicitPattern } ?? false
+    if hasBatchFlags || forceRegex || posIsBatch {
+        cmdMoveToDisplayBatch(query: winQuery, appFilter: appFilter, titleFilter: titleFilter,
+                              displayFilterQuery: displayFilterQuery, fromSpaceQuery: fromSpaceQuery,
+                              forceRegex: forceRegex, dstDisplayQuery: dstDisplayQuery,
+                              positionMode: positionMode, raiseWindow: raiseWindow,
+                              timeout: timeout, dryRun: dryRun)
+        return
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
     let snap = takeSnapshot()
-    let win = resolveWindow(positional[0], titleFilter: titleFilter, in: snap)
+    let win = resolveWindow(winQuery!, titleFilter: titleFilter, in: snap)
     let srcDisp = displayContaining(bounds: win.bounds, in: snap.displays)
         ?? snap.displays.first(where: { $0.index == win.displayIndex })
         ?? snap.displays[0]
-    let dstDisp = resolveRelativeDisplay(positional[1], currentDisplayIndex: srcDisp.index, in: snap)
+    let dstDisp = resolveRelativeDisplay(dstDisplayQuery, currentDisplayIndex: srcDisp.index, in: snap)
 
     let effectivePos = positionMode ?? "fit"
     let alreadyThere = (srcDisp.uuid == dstDisp.uuid) && (positionMode == nil)
@@ -1690,42 +1952,7 @@ func cmdMove(_ args: [String]) {
         return
     }
 
-    // Compute destination bounds inside dstDisp.visibleFrame (CG top-left coords)
-    let vf = dstDisp.visibleFrame
-    var newW = win.bounds.width
-    var newH = win.bounds.height
-    var newX = vf.x
-    var newY = vf.y
-
-    switch effectivePos {
-    case "maximize":
-        newX = vf.x
-        newY = vf.y
-        newW = vf.width
-        newH = vf.height
-    case "center":
-        newW = min(newW, vf.width)
-        newH = min(newH, vf.height)
-        newX = vf.x + (vf.width - newW) / 2.0
-        newY = vf.y + (vf.height - newH) / 2.0
-    case "keep":
-        // Preserve relative offset from source display origin
-        let relX = win.bounds.x - srcDisp.visibleFrame.x
-        let relY = win.bounds.y - srcDisp.visibleFrame.y
-        newX = vf.x + relX
-        newY = vf.y + relY
-    default: // "fit": preserve proportional position, clamped cleanly within target visibleFrame
-        newW = min(newW, vf.width)
-        newH = min(newH, vf.height)
-        let srcSpanX = max(1.0, srcDisp.visibleFrame.width - win.bounds.width)
-        let srcSpanY = max(1.0, srcDisp.visibleFrame.height - win.bounds.height)
-        let fracX = min(1.0, max(0.0, (win.bounds.x - srcDisp.visibleFrame.x) / srcSpanX))
-        let fracY = min(1.0, max(0.0, (win.bounds.y - srcDisp.visibleFrame.y) / srcSpanY))
-        newX = vf.x + fracX * max(0.0, vf.width - newW)
-        newY = vf.y + fracY * max(0.0, vf.height - newH)
-    }
-
-    let targetBounds = RectBox(x: round(newX), y: round(newY), width: round(newW), height: round(newH))
+    let targetBounds = computeDisplayMoveBounds(win: win, srcDisp: srcDisp, dstDisp: dstDisp, effectivePos: effectivePos)
 
     if dryRun {
         let ms = Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
@@ -1996,6 +2223,441 @@ func cmdMoveToSpace(windowQuery: String, titleFilter: String?, spaceQuery: Strin
 
     report(dry: false, readIDs: readIDs, visible: visibleAfter,
            timings: [("call_ms", .int(callMs)), ("confirm_ms", .int(confirmMs)), ("follow_ms", .int(followMs))])
+}
+
+func cmdMoveToSpaceBatch(query: String?, appFilter: String?, titleFilter: String?,
+                         displayFilterQuery: String?, fromSpaceQuery: String?,
+                         forceRegex: Bool, spaceQuery: String, follow: Bool,
+                         timeout: Double, dryRun: Bool) {
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    func msSince(_ t: UInt64) -> Int { Int((DispatchTime.now().uptimeNanoseconds - t) / 1_000_000) }
+
+    let sl = SkyLight.shared
+    let snap = takeSnapshot()
+    let dispFilter = displayFilterQuery.map { resolveDisplay($0, in: snap) }
+
+    var fromSpaceID: UInt64? = nil
+    if let fsq = fromSpaceQuery {
+        let (_, sp) = resolveSpace(fsq, displayFilter: dispFilter, in: snap)
+        fromSpaceID = sp.id
+    }
+
+    let matched = resolveWindowsBatch(query: query, appFilter: appFilter, titleFilter: titleFilter,
+                                      displayFilter: dispFilter, fromSpaceID: fromSpaceID,
+                                      forceRegex: forceRegex, in: snap)
+    guard !matched.isEmpty else {
+        fail("no windows matched selector", code: ExitCode.failed)
+    }
+
+    // Validate explicit global Space queries (id:<N> / UUID) up front so typos still exit 1 cleanly.
+    let sqTrim = spaceQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    let sqLower = sqTrim.lowercased()
+    var explicitSpaceFilter: (DisplayEntry, SpaceEntry)? = nil
+    if sqLower.hasPrefix("id:") {
+        explicitSpaceFilter = resolveSpace(sqTrim, displayFilter: dispFilter, in: snap)
+    }
+
+    struct PlannedMove {
+        let win: WindowEntry
+        let disp: DisplayEntry
+        let home: SpaceEntry
+        let target: SpaceEntry
+    }
+
+    var toMove: [PlannedMove] = []
+    var unchanged: [PlannedMove] = []
+    var skipped: [(WindowEntry, String)] = []
+
+    for win in matched {
+        guard let disp = snap.displays.first(where: { $0.uuid == win.displayUUID }) else {
+            skipped.append((win, "no_display"))
+            continue
+        }
+        let homeIDs = sl.spaceIDs(forWindow: win.wid)
+        if homeIDs.count > 1 {
+            skipped.append((win, "all_desktops"))
+            continue
+        }
+        guard let homeID = homeIDs.first, let home = disp.spaces.first(where: { $0.id == homeID }) else {
+            skipped.append((win, "no_space"))
+            continue
+        }
+        if home.type != "desktop" {
+            skipped.append((win, "fullscreen"))
+            continue
+        }
+
+        let target: SpaceEntry
+        if let (ed, esp) = explicitSpaceFilter {
+            if ed.uuid != disp.uuid {
+                skipped.append((win, "other_display"))
+                continue
+            }
+            target = esp
+        } else {
+            let spaces = disp.spaces
+            let homePos = spaces.firstIndex(where: { $0.id == home.id }) ?? 0
+            if sqLower == "next" || sqLower == "right" {
+                if homePos + 1 >= spaces.count {
+                    skipped.append((win, "already_last_space"))
+                    continue
+                }
+                target = spaces[homePos + 1]
+            } else if sqLower == "prev" || sqLower == "previous" || sqLower == "left" {
+                if homePos <= 0 {
+                    skipped.append((win, "already_first_space"))
+                    continue
+                }
+                target = spaces[homePos - 1]
+            } else if let n = Int(sqTrim) {
+                guard n >= 1 && n <= spaces.count else {
+                    // Fail immediately if out of range on the only/filtered display
+                    if snap.displays.count == 1 || dispFilter != nil {
+                        fail("Space \(sqTrim) is out of range for '\(disp.name)' (1..\(spaces.count))", code: ExitCode.failed)
+                    }
+                    skipped.append((win, "space_out_of_range"))
+                    continue
+                }
+                target = spaces[n - 1]
+            } else {
+                let (d, sp) = resolveSpace(sqTrim, displayFilter: disp, in: snap)
+                if d.uuid != disp.uuid {
+                    skipped.append((win, "other_display"))
+                    continue
+                }
+                target = sp
+            }
+        }
+
+        if target.type != "desktop" {
+            skipped.append((win, "target_fullscreen"))
+            continue
+        }
+
+        let plan = PlannedMove(win: win, disp: disp, home: home, target: target)
+        if target.id == home.id {
+            unchanged.append(plan)
+        } else {
+            toMove.append(plan)
+        }
+    }
+
+    if toMove.isEmpty && unchanged.isEmpty {
+        let skippedJSON = skipped.map { (w, r) in
+            JSON.obj([("wid", .int(Int(w.wid))), ("app", .str(w.app)), ("title", .str(w.title)), ("reason", .str(r))])
+        }
+        fail("all \(skipped.count) matched window(s) were ineligible to move between Spaces",
+             code: ExitCode.refused,
+             extra: [("skipped", .arr(skippedJSON))])
+    }
+
+    let changed = !toMove.isEmpty
+    if changed, let why = sl.bridgedMoveMissing {
+        fail("can't move windows between Spaces with SIP on: \(why)", code: ExitCode.failed)
+    }
+
+    let chosen = changed ? "bridged" : "noop"
+
+    func skippedJSON() -> JSON {
+        .arr(skipped.map { (w, r) in
+            .obj([("wid", .int(Int(w.wid))), ("app", .str(w.app)), ("title", .str(w.title)), ("reason", .str(r))])
+        })
+    }
+
+    func planJSON(_ p: PlannedMove, moved: Bool) -> JSON {
+        .obj([
+            ("wid", .int(Int(p.win.wid))),
+            ("app", .str(p.win.app)),
+            ("title", .str(p.win.title)),
+            ("changed", .bool(moved)),
+            ("display", p.disp.stubJSON),
+            ("was_space", p.home.stubJSON),
+            ("now_space", p.target.stubJSON)
+        ])
+    }
+
+    if dryRun {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("batch", .bool(true)),
+                ("changed", .bool(changed)),
+                ("dry_run", .bool(true)),
+                ("method", .str(chosen)),
+                ("matched", .int(matched.count)),
+                ("moved_count", .int(toMove.count)),
+                ("unchanged_count", .int(unchanged.count)),
+                ("skipped_count", .int(skipped.count)),
+                ("follow", .bool(follow)),
+                ("moved", .arr(toMove.map { planJSON($0, moved: true) })),
+                ("unchanged", .arr(unchanged.map { planJSON($0, moved: false) })),
+                ("skipped", skippedJSON()),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("[dry-run] Matched \(matched.count) window(s): would move \(toMove.count), unchanged \(unchanged.count), skipped \(skipped.count)")
+            for p in toMove {
+                say("  -> [\(p.win.wid)] \(p.win.app): Space \(p.home.displayLocalIndex) -> Space \(p.target.displayLocalIndex) on Display [\(p.disp.index)] \(p.disp.name)")
+            }
+        }
+        return
+    }
+
+    // Determine follow target if requested
+    let followTarget: (DisplayEntry, SpaceEntry)? = {
+        guard follow else { return nil }
+        if let first = toMove.first { return (first.disp, first.target) }
+        if let first = unchanged.first { return (first.disp, first.target) }
+        return nil
+    }()
+    let needSwitch: Bool = {
+        guard let (d, sp) = followTarget else { return false }
+        let vis = d.spaces.first(where: { $0.isActive })
+        return vis?.id != sp.id
+    }()
+    if needSwitch && !AXIsProcessTrusted() && !CGPreflightPostEventAccess() {
+        fail("--follow switches Spaces with the Dock's hotkeys, which needs Accessibility permission for the app running \(TOOL_NAME); nothing was moved", code: ExitCode.failed)
+    }
+
+    var callMs = 0
+    var confirmMs = 0
+    if changed {
+        let tCall = DispatchTime.now().uptimeNanoseconds
+        // Group windows by target Space ID so SkyLight moves each batch in one bridged call
+        var groupsBySpace: [UInt64: [PlannedMove]] = [:]
+        var orderedSpaceIDs: [UInt64] = []
+        for p in toMove {
+            if groupsBySpace[p.target.id] == nil { orderedSpaceIDs.append(p.target.id) }
+            groupsBySpace[p.target.id, default: []].append(p)
+        }
+        for sid in orderedSpaceIDs {
+            let group = groupsBySpace[sid]!
+            let wids = group.map { $0.win.wid }
+            guard sl.performBridgedMove(windows: wids, toSpace: sid) else {
+                fail("could not build SkyLight's bridged move operation for Space id:\(sid)", code: ExitCode.failed)
+            }
+        }
+        callMs = msSince(tCall)
+        vlog("batch bridged move handed \(toMove.count) window(s) across \(orderedSpaceIDs.count) Space(s) in \(callMs) ms")
+
+        let deadline = Date().addingTimeInterval(timeout)
+        var pending = toMove
+        while !pending.isEmpty {
+            pending = pending.filter { sl.spaceIDs(forWindow: $0.win.wid) != [$0.target.id] }
+            if pending.isEmpty || Date() >= deadline { break }
+            if CFRunLoopRunInMode(.defaultMode, 0.015, false) == .finished { usleep(15_000) }
+        }
+        confirmMs = msSince(tCall)
+        if !pending.isEmpty {
+            let unconfJSON = pending.map { planJSON($0, moved: false) }
+            fail("\(pending.count) of \(toMove.count) window(s) did not confirm on target Space within \(String(format: "%.1f", timeout))s",
+                 code: ExitCode.unconfirmed,
+                 extra: [
+                    ("batch", .bool(true)),
+                    ("method", .str(chosen)),
+                    ("unconfirmed", .arr(unconfJSON)),
+                    ("ms", .int(msSince(t0)))
+                 ])
+        }
+    }
+
+    var followMs = 0
+    if needSwitch, let (fd, fsp) = followTarget {
+        let tf = DispatchTime.now().uptimeNanoseconds
+        _ = performSwitch(to: fsp, on: fd, timeout: timeout, dryRun: false,
+                          context: ("moved \(toMove.count) window(s), but the ", [("moved", .bool(changed)), ("method", .str(chosen))]))
+        followMs = msSince(tf)
+    }
+
+    let ms = msSince(t0)
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("batch", .bool(true)),
+            ("changed", .bool(changed)),
+            ("dry_run", .bool(false)),
+            ("method", .str(chosen)),
+            ("matched", .int(matched.count)),
+            ("moved_count", .int(toMove.count)),
+            ("unchanged_count", .int(unchanged.count)),
+            ("skipped_count", .int(skipped.count)),
+            ("follow", .bool(follow)),
+            ("moved", .arr(toMove.map { planJSON($0, moved: true) })),
+            ("unchanged", .arr(unchanged.map { planJSON($0, moved: false) })),
+            ("skipped", skippedJSON()),
+            ("timings", .obj([("call_ms", .int(callMs)), ("confirm_ms", .int(confirmMs)), ("follow_ms", .int(followMs))])),
+            ("ms", .int(ms))
+        ]))
+    } else {
+        say("Moved \(toMove.count) window(s) (unchanged: \(unchanged.count), skipped: \(skipped.count), \(chosen), \(ms)ms)")
+    }
+}
+
+func cmdMoveToDisplayBatch(query: String?, appFilter: String?, titleFilter: String?,
+                           displayFilterQuery: String?, fromSpaceQuery: String?,
+                           forceRegex: Bool, dstDisplayQuery: String,
+                           positionMode: String?, raiseWindow: Bool,
+                           timeout: Double, dryRun: Bool) {
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    func msSince(_ t: UInt64) -> Int { Int((DispatchTime.now().uptimeNanoseconds - t) / 1_000_000) }
+
+    let snap = takeSnapshot()
+    let dispFilter = displayFilterQuery.map { resolveDisplay($0, in: snap) }
+    var fromSpaceID: UInt64? = nil
+    if let fsq = fromSpaceQuery {
+        let (_, sp) = resolveSpace(fsq, displayFilter: dispFilter, in: snap)
+        fromSpaceID = sp.id
+    }
+
+    let matched = resolveWindowsBatch(query: query, appFilter: appFilter, titleFilter: titleFilter,
+                                      displayFilter: dispFilter, fromSpaceID: fromSpaceID,
+                                      forceRegex: forceRegex, in: snap)
+    guard !matched.isEmpty else {
+        fail("no windows matched selector", code: ExitCode.failed)
+    }
+
+    let effectivePos = positionMode ?? "fit"
+
+    struct Plan {
+        let win: WindowEntry
+        let srcDisp: DisplayEntry
+        let dstDisp: DisplayEntry
+        let targetBounds: RectBox
+        let alreadyThere: Bool
+    }
+
+    var plans: [Plan] = []
+    for win in matched {
+        let srcDisp = displayContaining(bounds: win.bounds, in: snap.displays)
+            ?? snap.displays.first(where: { $0.index == win.displayIndex })
+            ?? snap.displays[0]
+        let dstDisp = resolveRelativeDisplay(dstDisplayQuery, currentDisplayIndex: srcDisp.index, in: snap)
+        let alreadyThere = (srcDisp.uuid == dstDisp.uuid) && (positionMode == nil)
+        let tb = computeDisplayMoveBounds(win: win, srcDisp: srcDisp, dstDisp: dstDisp, effectivePos: effectivePos)
+        plans.append(Plan(win: win, srcDisp: srcDisp, dstDisp: dstDisp, targetBounds: tb, alreadyThere: alreadyThere))
+    }
+
+    let toMove = plans.filter { !$0.alreadyThere }
+    let unchanged = plans.filter { $0.alreadyThere }
+    let changed = !toMove.isEmpty
+
+    func planJSON(_ p: Plan, moved: Bool, bounds: RectBox) -> JSON {
+        .obj([
+            ("wid", .int(Int(p.win.wid))),
+            ("app", .str(p.win.app)),
+            ("title", .str(p.win.title)),
+            ("changed", .bool(moved)),
+            ("was_display", p.srcDisp.stubJSON),
+            ("now_display", p.dstDisp.stubJSON),
+            ("bounds", bounds.json)
+        ])
+    }
+
+    if dryRun || !changed {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("batch", .bool(true)),
+                ("changed", .bool(changed)),
+                ("dry_run", .bool(dryRun)),
+                ("position", .str(effectivePos)),
+                ("matched", .int(matched.count)),
+                ("moved_count", .int(toMove.count)),
+                ("unchanged_count", .int(unchanged.count)),
+                ("skipped_count", .int(0)),
+                ("moved", .arr(toMove.map { planJSON($0, moved: true, bounds: $0.targetBounds) })),
+                ("unchanged", .arr(unchanged.map { planJSON($0, moved: false, bounds: $0.win.bounds) })),
+                ("skipped", .arr([])),
+                ("ms", .int(ms))
+            ]))
+        } else if dryRun {
+            say("[dry-run] Matched \(matched.count) window(s): would move \(toMove.count), unchanged \(unchanged.count)")
+        } else {
+            say("All \(unchanged.count) matched window(s) are already on target display")
+        }
+        return
+    }
+
+    if !AXIsProcessTrusted() {
+        fail("Accessibility permission required to move windows. Grant access to your terminal in System Settings > Privacy & Security > Accessibility.", code: ExitCode.failed)
+    }
+
+    var movedItems: [(Plan, RectBox)] = []
+    var skipped: [(WindowEntry, String)] = []
+    var unconfirmed: [Plan] = []
+
+    for p in toMove {
+        guard let axWin = findAXWindow(pid: p.win.pid, wid: p.win.wid, title: p.win.title) else {
+            skipped.append((p.win, "no_ax_handle"))
+            continue
+        }
+        let pt = CGPoint(x: p.targetBounds.x, y: p.targetBounds.y)
+        let sz = CGSize(width: p.targetBounds.width, height: p.targetBounds.height)
+        _ = setAXPoint(axWin, pt)
+        _ = setAXSize(axWin, sz)
+        _ = setAXPoint(axWin, pt)
+        if raiseWindow {
+            AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            NSRunningApplication(processIdentifier: p.win.pid)?.activate()
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        var confirmedBounds = p.win.bounds
+        var ok = false
+        while true {
+            if let b = currentWindowBounds(wid: p.win.wid) {
+                confirmedBounds = b
+                if let d = displayContaining(bounds: b, in: snap.displays), d.uuid == p.dstDisp.uuid {
+                    ok = true
+                    break
+                }
+            }
+            if Date() >= deadline { break }
+            usleep(35_000)
+        }
+        if ok {
+            movedItems.append((p, confirmedBounds))
+        } else {
+            unconfirmed.append(p)
+        }
+    }
+
+    let ms = msSince(t0)
+    if !unconfirmed.isEmpty {
+        fail("\(unconfirmed.count) window(s) did not confirm on target display within \(String(format: "%.1f", timeout))s",
+             code: ExitCode.unconfirmed,
+             extra: [
+                ("batch", .bool(true)),
+                ("moved_count", .int(movedItems.count)),
+                ("unconfirmed_count", .int(unconfirmed.count)),
+                ("ms", .int(ms))
+             ])
+    }
+
+    let skippedJSON = JSON.arr(skipped.map { (w, r) in
+        .obj([("wid", .int(Int(w.wid))), ("app", .str(w.app)), ("title", .str(w.title)), ("reason", .str(r))])
+    })
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("batch", .bool(true)),
+            ("changed", .bool(!movedItems.isEmpty)),
+            ("dry_run", .bool(false)),
+            ("position", .str(effectivePos)),
+            ("matched", .int(matched.count)),
+            ("moved_count", .int(movedItems.count)),
+            ("unchanged_count", .int(unchanged.count)),
+            ("skipped_count", .int(skipped.count)),
+            ("moved", .arr(movedItems.map { planJSON($0.0, moved: true, bounds: $0.1) })),
+            ("unchanged", .arr(unchanged.map { planJSON($0, moved: false, bounds: $0.win.bounds) })),
+            ("skipped", skippedJSON),
+            ("ms", .int(ms))
+        ]))
+    } else {
+        say("Moved \(movedItems.count) window(s) (unchanged: \(unchanged.count), skipped: \(skipped.count), \(ms)ms)")
+    }
 }
 
 func cmdOpen(_ args: [String]) {
@@ -2365,8 +3027,9 @@ and Space coordinates.
 Options:
   -d, --display <target>   Filter by display
   -s, --space <target>     Filter by Space
-  -a, --app <name>         Filter by app name or bundle ID substring
-  --title <substr>         Filter by window title substring
+  -a, --app <pattern>      Filter by app name or bundle ID (string, glob *, ?, or re:/.../)
+  --title <pattern>        Filter by window title (string, glob *, ?, or re:/.../)
+  --regex                  Treat --app and --title patterns as regular expressions
   --onscreen               Only currently onscreen windows
   --all-windows            Include background/system helper layer-0 windows
   -j, --json               Output JSON ({"windows":[...]})
@@ -2375,7 +3038,8 @@ Options:
 
 Examples:
   \(TOOL_NAME) windows
-  \(TOOL_NAME) windows --space 1 --app Terminal -j
+  \(TOOL_NAME) windows --space 1 --app "Term*" -j
+  \(TOOL_NAME) windows --app "/Safari|Firefox/" -j
   \(TOOL_NAME) windows --onscreen -j | jq -r '.windows[].wid'
 """)
     case "switch", "go", "focus":
@@ -2412,20 +3076,27 @@ Examples:
         print("""
 Usage: \(TOOL_NAME) move <window> <display> [options]
        \(TOOL_NAME) move <window> --space <space> [--follow] [options]
+       \(TOOL_NAME) move --app <pattern>|--all|--from-space <space> --space <space> [options]
 
-Moves a window to another display via Accessibility (SIP-safe) and verifies
+Moves one or more windows to another display via Accessibility (SIP-safe) and verifies
 the window's new bounds via CoreGraphics read-back.
 
-With --space, moves the window to another Space on its own display through
+With --space, moves the window(s) to another Space on their own display through
 SkyLight's bridged window-management operation: SIP stays on, the Space you
-see doesn't change, no mouse or keys are synthesized. The window's Space is
+see doesn't change, no mouse or keys are synthesized. Each window's Space is
 read back from SkyLight (exit 4 if it never shows within --timeout). Fragile:
 a private macOS API that an update can change or remove (see the README).
 
-Window forms:
+Window & group forms:
   <wid>                    Numeric CGWindowID (from 'windows' or 'list')
   focused | front          Frontmost onscreen window
-  <app-name>               App name, bundle ID, or title substring
+  <app-name>               Single window by app name, bundle ID, or title substring
+  '*' | all                Batch: ALL eligible windows (quote '*' in zsh)
+  <glob>                   Batch: wildcard match with * or ? (e.g. 'Term*', '*Chrome*')
+  re:<expr> | /<expr>/     Batch: case-insensitive regex match (e.g. '/Safari|Firefox/')
+  -a, --app <pattern>      Batch: ALL windows of matching app(s) (string, glob, or regex)
+  --all                    Batch: ALL windows matching filters
+  --from-space <space>     Batch: ALL windows currently on <space>
 
 Display forms:
   <index> | <id>           0-based display index or CGDirectDisplayID
@@ -2442,14 +3113,19 @@ Space forms (--space; always on the window's display):
   id:<space_id> | <uuid>   SkyLight ManagedSpaceID, or Space UUID / unique prefix
 
 Options:
-  --title <substr>         Narrow window selection by title substring
+  -a, --app <pattern>      Move ALL windows matching app name or bundle ID
+  --title <pattern>        Narrow selection by window title (string, glob, or regex)
+  --all                    Move ALL matching windows
+  --regex                  Treat window/--app/--title patterns as regular expressions
+  --from-space <space>     Select source windows currently on <space>
+  -d, --display <target>   Scope batch selection to one display
   -p, --position <mode>    Display moves: fit (default), center, keep, maximize
   --raise                  Display moves: raise and focus the window after moving
   -s, --space <space>      Move to this Space of the window's display instead
   --follow                 With --space: then switch to that Space (Dock hotkeys,
                            read back; needs Accessibility, checked before moving)
   -t, --timeout <sec>      Read-back timeout in seconds (default: 3.0)
-  -n, --dry-run            Resolve window and target (and --space's method) without moving
+  -n, --dry-run            Resolve window(s) and target without moving
   -j, --json               Output transaction result as JSON
   -v, --verbose            Diagnostics on stderr
   -q, --quiet              Suppress stdout text
@@ -2464,7 +3140,12 @@ Examples:
   \(TOOL_NAME) move 151088 0 --position center -j
   \(TOOL_NAME) move front --space 3
   \(TOOL_NAME) move front --space next --follow
-  \(TOOL_NAME) move 151088 --space current -j      # bring it to the Space you're on
+  \(TOOL_NAME) move 151088 --space current -j          # bring it to the Space you're on
+  \(TOOL_NAME) move "*" --space current                # bring ALL desktop windows to current Space
+  \(TOOL_NAME) move all --space 1                      # consolidate ALL desktop windows to Space 1
+  \(TOOL_NAME) move --app Terminal --space 2           # move ALL Terminal windows to Space 2
+  \(TOOL_NAME) move --from-space 2 --space 1           # vacate Space 2 into Space 1
+  \(TOOL_NAME) move --app "/Safari|Firefox/" --space 3 # move all browsers via regex
 """)
     case "open", "launch":
         print("""

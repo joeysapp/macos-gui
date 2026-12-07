@@ -163,6 +163,27 @@ else
     print "  ⏭  move --space dry runs skipped (no onscreen window on a single Space)"
 fi
 
+# 5b. Wildcard / regex / batch group-op checks (all dry-run / read-only)
+assert_json_expr 0 "isinstance(d['windows'], list)" "windows --app glob (*)" "$BIN" windows --app "*" -j
+assert_json_expr 0 "isinstance(d['windows'], list)" "windows --app regex (/.../)" "$BIN" windows --app "/Terminal|Finder/" -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "windows invalid regex exits 2" "$BIN" windows --app "re:[unclosed" -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "move invalid regex exits 2" "$BIN" move "re:[unclosed" --space current --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" \
+    "move '*' --space current --dry-run (wildcard batch)" "$BIN" move "*" --space current --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" \
+    "move all --space current --dry-run (all keyword batch)" "$BIN" move all --space current --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" \
+    "move --all --space current --dry-run (--all flag batch)" "$BIN" move --all --space current --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" \
+    "move --from-space current --space current --dry-run (--from-space batch)" "$BIN" move --from-space current --space current --dry-run -j
+PICK_APP=$(python3 -c 'import json,sys; ws=json.loads(sys.stdin.read())["windows"]; print(ws[0]["app"] if ws else "")' <<< "$("$BIN" windows -j 2>/dev/null)" 2>/dev/null)
+if [[ -n "$PICK_APP" ]]; then
+    assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" \
+        "move --app <app> --space current --dry-run (app group move)" "$BIN" move --app "$PICK_APP" --space current --dry-run -j
+    assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" \
+        "move --app <app> main --dry-run (app group display move)" "$BIN" move --app "$PICK_APP" main --dry-run -j
+fi
+
 # 6. controls.json: schema (value kinds incl. number, value-taking do, one-line fragile), and move-to-space's
 #    own arguments parse (run as a dry run with a Space number filled in).
 if python3 - "$HERE/controls.json" <<'PY'

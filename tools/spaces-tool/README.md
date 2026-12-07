@@ -33,9 +33,10 @@ Lists displays, every Space on each display (including inactive Spaces), and eve
 
 - **`list`**: `-d, --display <target>`, `-s, --space <target>`, `--no-windows`, `--all-windows`
 - **`current`**: `-d, --display <target>`
-- **`windows`**: `-d, --display <target>`, `-s, --space <target>`, `-a, --app <name>`, `--title <substr>`, `--onscreen`, `--all-windows`
+- **`windows`**: `-d, --display <target>`, `-s, --space <target>`, `-a, --app <pattern>`, `--title <pattern>`, `--regex`, `--onscreen`, `--all-windows`
 - **`switch`**: `-d, --display <target>`, `-t, --timeout <sec>` (default `3.0`), `-n, --dry-run`
-- **`move`**: `--title <substr>`, `-p, --position <fit|center|keep|maximize>`, `--raise`, `-s, --space <space>` (then no `<display>`, `--position`, or `--raise`), `--follow` (with `--space`), `-t, --timeout <sec>`, `-n, --dry-run`
+- **`move`**: `-a, --app <pattern>` (batch all windows of matching app), `--title <pattern>`, `--all`, `--regex`, `--from-space <space>`, `-d, --display <target>`, `-p, --position <fit|center|keep|maximize>`, `--raise`, `-s, --space <space>` (then no positional `<display>`, `--position`, or `--raise`), `--follow` (with `--space`), `-t, --timeout <sec>`, `-n, --dry-run`
+  - **Pattern & group selectors**: `*`, `all`, globs (`Term*`, `*Chrome*`, `?`), regex (`re:^Term`, `/Safari|Firefox/`, or `--regex`), `--app <pattern>`, `--all`, and `--from-space <space>` trigger batch mode (ineligible fullscreen/All-Desktops windows are skipped and reported in `skipped[]`).
 - **`open`**: `-s, --space <target>`, `-d, --display <target>`, `-b, --bundle <id>`, `--new`, `-g, --background`, `-w, --wait`, `-e, --env KEY=VAL`, `--args ...` / `-- <args...>`, `-t, --timeout <sec>`, `-n, --dry-run`
 - **`watch`**: `-d, --display <target>`
 
@@ -110,6 +111,9 @@ spaces-tool switch back
 spaces-tool move Safari "LG" --position maximize --raise
 spaces-tool move front --space 3
 spaces-tool move front --space next --follow
+spaces-tool move "*" --space current
+spaces-tool move --app Terminal --space 2
+spaces-tool move --from-space 2 --space 1
 spaces-tool open "https://github.com" --space 3
 spaces-tool watch -j
 ```
