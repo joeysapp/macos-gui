@@ -1,5 +1,6 @@
-# Built binaries
+# Built binaries (keep _*-tool zsh completions tracked)
 tools/*-tool/*-tool
+!tools/*-tool/_*-tool
 
 tmp
 

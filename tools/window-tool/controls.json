@@ -1,0 +1,81 @@
+{
+  "tool": "window-tool",
+  "controls": [
+    {
+      "name": "frontmost-app",
+      "says": "the currently active frontmost application",
+      "phrases": ["front app", "frontmost app", "active app", "switch app"],
+      "value": "text",
+      "values": "running application name or bundle ID",
+      "get": ["front", "-j"],
+      "read": "app.name",
+      "set": ["raise", "{value}", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "running-apps",
+      "says": "every running GUI application with PID and window count",
+      "phrases": ["running apps", "open apps", "applications"],
+      "get": ["running", "-j"],
+      "read": "apps.*",
+      "show": "{name} (pid {pid}, {window_count} windows)"
+    },
+    {
+      "name": "front-window",
+      "says": "the currently focused window: app, title, and window ID",
+      "phrases": ["front window", "active window", "focused window"],
+      "get": ["front", "-j"],
+      "read": "window",
+      "show": "{app}: {title} ({wid})"
+    },
+    {
+      "name": "tile-window",
+      "says": "snap the front window to a screen layout preset",
+      "phrases": ["tile window", "snap window", "arrange window"],
+      "value": "enum:left|right|top|bottom|maximize|center|top-left|top-right|bottom-left|bottom-right",
+      "values": "left, right, top, bottom, maximize, center, top-left, top-right, bottom-left, or bottom-right",
+      "do": ["tile", "front", "{value}", "-j"],
+      "fragile": "uses Accessibility on whichever window is frontmost the moment it runs and requires Accessibility permission"
+    },
+    {
+      "name": "minimize-window",
+      "says": "minimize the frontmost window",
+      "phrases": ["minimize window", "minimize front window"],
+      "do": ["minimize", "front", "-j"],
+      "fragile": "uses Accessibility on whichever window is frontmost the moment it runs and cannot minimize fullscreen windows"
+    },
+    {
+      "name": "unminimize-window",
+      "says": "restore a minimized window by app name or window ID and bring it to front",
+      "phrases": ["unminimize window", "restore window"],
+      "value": "text",
+      "values": "application name or window ID",
+      "do": ["unminimize", "{value}", "--raise", "-j"],
+      "fragile": "uses Accessibility to deminiaturize the first minimized window matching the app name or window ID"
+    },
+    {
+      "name": "hide-app",
+      "says": "hide a running application",
+      "phrases": ["hide app", "hide application"],
+      "value": "text",
+      "values": "running application name, bundle ID, or front",
+      "do": ["hide", "{value}", "-j"]
+    },
+    {
+      "name": "unhide-app",
+      "says": "unhide a hidden application",
+      "phrases": ["unhide app", "show app", "show application"],
+      "value": "text",
+      "values": "hidden application name or bundle ID",
+      "do": ["unhide", "{value}", "-j"]
+    },
+    {
+      "name": "raise-app",
+      "says": "bring a running application or window ID to the front",
+      "phrases": ["raise app", "focus app", "bring to front"],
+      "value": "text",
+      "values": "running application name, bundle ID, or window ID",
+      "do": ["raise", "{value}", "-j"]
+    }
+  ]
+}

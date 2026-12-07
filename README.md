@@ -19,10 +19,11 @@ Every tool is an independent, single-purpose executable adhering to a shared CLI
 - [`background-tool`](tools/background-tool/README.md): Display-UUID-targeted wallpapers, solid colors, rotation, and dynamic HEIC wallpaper generation (`solar`, `time`, `appearance`).
 - [`hot-corner-tool`](tools/hot-corner-tool/README.md): Stateless Dock triggers for Show Desktop, Mission Control, Application Windows (App Exposé), and Notification Center.
 - [`spotify-tool`](tools/spotify-tool/README.md): Local Apple Events Spotify controller with full `Spotify.sdef` coverage, zero-CPU `DistributedNotificationCenter` `watch`/`wait`, URL↔URI normalization, aliases, smooth `--fade` volume ducking, and complete `controls.json`.
+- [`window-tool`](tools/window-tool/README.md): Per-window & per-application Accessibility levers (`running`, `list`, `front`, `raise`, `focus`, `minimize`, `unminimize`, `close`, `hide`, `unhide`, `quit`, `resize`, `tile`, `watch`) with read-back transactions and safety guards.
 
 ### Design Specs & Incubating
 
-- [`application-tools`](tools/application-tools/README.md): Incubating window/app focus prototype (`raise-target.sh`) and `window-tool` consolidation roadmap.
+- [`application-tools`](tools/application-tools/README.md): Archived window-focus shell prototype (`raise-target.sh`); graduated to [`window-tool`](tools/window-tool/README.md).
 - [`automation-tool`](tools/automation-tool/README.md): Archived Python OCR/Quartz prototypes and decomposition notes (`ocr-tool` / `input-tool`).
 
 ## Cross-Tool Symbiosis
@@ -77,4 +78,5 @@ autoload -Uz compinit && compinit
   ./tools/background-tool/check.sh
   ./tools/hot-corner-tool/check.sh
   ./tools/spotify-tool/check.sh
+  ./tools/window-tool/check.sh
   ```

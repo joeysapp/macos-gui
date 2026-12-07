@@ -1,6 +1,6 @@
-# `application-tools` (Incubating)
+# `application-tools` (Graduated -> `window-tool`)
 
-> **Status**: Incubating helper directory. Not yet installed by `scripts/install.sh`.
+> **Status**: Graduated to [`tools/window-tool/`](../window-tool/README.md) (installed by `scripts/install.sh`). `raise-target.sh` is retained here as the archived shell prototype.
 
 ## Current Contents
 - [`raise-target.sh`](raise-target.sh) — Prototype shell helper using System Events (`AXRaise` + `set frontmost to true`) to focus an application window prior to capture.

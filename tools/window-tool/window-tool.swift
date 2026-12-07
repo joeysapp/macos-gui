@@ -1,0 +1,2999 @@
+// window-tool - native macOS per-window & per-application Accessibility CLI.
+//
+// Commands: running, list, front, raise, focus, minimize, unminimize, close,
+//           hide, unhide, quit, resize, tile, watch, version, help.
+// -j/--json output is a strict machine-readable contract (single-line JSON, NDJSON for watch).
+// Every mutating verb performs a read-back transaction: reads current state first,
+// acts only when needed (changed:false otherwise), verifies from macOS, and exits 4 if unconfirmed.
+
+import Foundation
+import CoreGraphics
+import AppKit
+import ApplicationServices
+import MachO
+import Darwin
+
+let TOOL_NAME = "window-tool"
+let TOOL_VERSION = "0.1.0"
+let SUITE_NAME = "macos-gui"
+
+struct BuildMeta {
+    let suiteVersion: String
+    let commit: String
+    let dirty: Bool
+    let builtAt: String
+}
+
+let buildMeta: BuildMeta = {
+    var size: UInt = 0
+    if let hdr = _dyld_get_image_header(0)?.withMemoryRebound(to: mach_header_64.self, capacity: 1, { $0 }),
+       let ptr = getsectiondata(hdr, "__TEXT", "__build_info", &size), size > 0 {
+        let data = Data(bytes: ptr, count: Int(size))
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return BuildMeta(
+                suiteVersion: obj["suite_version"] as? String ?? "0.4.0-dev",
+                commit: obj["commit"] as? String ?? "dev",
+                dirty: obj["dirty"] as? Bool ?? false,
+                builtAt: obj["built_at"] as? String ?? "unknown"
+            )
+        }
+    }
+    return BuildMeta(suiteVersion: "0.4.0-dev", commit: "dev", dirty: false, builtAt: "unknown")
+}()
+
+let BUILD_SUITE_VERSION = buildMeta.suiteVersion
+let BUILD_COMMIT = buildMeta.commit
+let BUILD_DIRTY = buildMeta.dirty
+let BUILD_UTC = buildMeta.builtAt
+
+enum ExitCode {
+    static let ok: Int32 = 0
+    static let failed: Int32 = 1
+    static let usage: Int32 = 2
+    static let refused: Int32 = 3
+    static let unconfirmed: Int32 = 4
+    static func signal(_ s: Int32) -> Int32 { 128 + s }
+}
+
+// MARK: - Global Output State & Ordered JSON
+
+var jsonMode = false
+var verboseMode = false
+var quietMode = false
+var helpTopic = ""
+
+let procEnv = ProcessInfo.processInfo.environment
+let colorOK = isatty(STDOUT_FILENO) == 1 && procEnv["NO_COLOR"] == nil && procEnv["TERM"] != "dumb"
+
+enum JSON {
+    case str(String), int(Int), uint64(UInt64), num(Double), bool(Bool), null, arr([JSON]), obj([(String, JSON)])
+
+    var text: String {
+        switch self {
+        case .str(let s): return JSON.quote(s)
+        case .int(let i): return String(i)
+        case .uint64(let u): return String(u)
+        case .num(let d): return JSON.number(d)
+        case .bool(let b): return b ? "true" : "false"
+        case .null: return "null"
+        case .arr(let a): return "[" + a.map(\.text).joined(separator: ",") + "]"
+        case .obj(let o): return "{" + o.map { JSON.quote($0.0) + ":" + $0.1.text }.joined(separator: ",") + "}"
+        }
+    }
+
+    static func number(_ d: Double) -> String {
+        guard d.isFinite else { return "null" }
+        if d == d.rounded() && abs(d) < 1e15 { return String(Int(d)) }
+        return String(format: "%.2f", d)
+    }
+
+    static func quote(_ s: String) -> String {
+        var out = "\""
+        for u in s.unicodeScalars {
+            switch u {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if u.value < 0x20 || u.value == 0x7F || u.value == 0x2028 || u.value == 0x2029 {
+                    out += String(format: "\\u%04x", u.value)
+                } else {
+                    out.unicodeScalars.append(u)
+                }
+            }
+        }
+        return out + "\""
+    }
+}
+
+func emit(_ j: JSON) { print(j.text) }
+func say(_ s: String) { if !quietMode { print(s) } }
+func warn(_ s: String) { fputs(s + "\n", stderr) }
+func vlog(_ s: String) { if verboseMode { warn("\(TOOL_NAME): \(s)") } }
+func paint(_ s: String, _ sgr: String) -> String { colorOK ? "\u{1B}[\(sgr)m\(s)\u{1B}[0m" : s }
+
+func nowISO8601() -> String {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f.string(from: Date())
+}
+
+func versionString() -> String {
+    let dirtySuffix = BUILD_DIRTY ? "-dirty" : ""
+    if BUILD_COMMIT == "dev" {
+        return "\(TOOL_NAME) \(TOOL_VERSION) (\(SUITE_NAME) \(BUILD_SUITE_VERSION))"
+    }
+    return "\(TOOL_NAME) \(TOOL_VERSION) (\(SUITE_NAME) \(BUILD_SUITE_VERSION)+\(BUILD_COMMIT)\(dirtySuffix) built \(BUILD_UTC))"
+}
+
+func fail(_ message: String, code: Int32 = ExitCode.failed, extra: [(String, JSON)] = []) -> Never {
+    if jsonMode {
+        var fields: [(String, JSON)] = [
+            ("success", .bool(false)),
+            ("code", .int(Int(code))),
+            ("error", .str(message))
+        ]
+        fields.append(contentsOf: extra)
+        emit(.obj(fields))
+    } else {
+        warn("error: \(message)")
+        if code == ExitCode.usage {
+            let hint = helpTopic.isEmpty ? "\(TOOL_NAME) --help" : "\(TOOL_NAME) \(helpTopic) --help"
+            warn("Run '\(hint)' for usage.")
+        }
+    }
+    exit(code)
+}
+
+func msSince(_ t0: UInt64) -> Int {
+    Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
+}
+
+// MARK: - Accessibility Bridge (SIP-safe)
+
+final class AXBridge {
+    static let shared = AXBridge()
+
+    typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    typealias MainConnectionIDFn = @convention(c) () -> Int32
+    typealias CopySpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> CFArray?
+
+    private let axGetWindowFn: AXUIElementGetWindowFn?
+    private let cid: Int32
+    private let copySpacesForWindowsFn: CopySpacesForWindowsFn?
+
+    private init() {
+        let appSrv = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY)
+        if let h = appSrv, let sym = dlsym(h, "_AXUIElementGetWindow") {
+            self.axGetWindowFn = unsafeBitCast(sym, to: AXUIElementGetWindowFn.self)
+        } else {
+            self.axGetWindowFn = nil
+        }
+
+        let sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+        if let sl = sl, let pConn = dlsym(sl, "SLSMainConnectionID") {
+            self.cid = unsafeBitCast(pConn, to: MainConnectionIDFn.self)()
+        } else {
+            self.cid = 0
+        }
+        if let sl = sl, let pSpaces = dlsym(sl, "SLSCopySpacesForWindows") {
+            self.copySpacesForWindowsFn = unsafeBitCast(pSpaces, to: CopySpacesForWindowsFn.self)
+        } else {
+            self.copySpacesForWindowsFn = nil
+        }
+    }
+
+    func windowID(for element: AXUIElement) -> CGWindowID? {
+        guard let fn = axGetWindowFn else { return nil }
+        var wid: CGWindowID = 0
+        let err = fn(element, &wid)
+        return err == .success ? wid : nil
+    }
+
+    func hasAnySpace(wid: UInt32) -> Bool? {
+        guard cid != 0, let fn = copySpacesForWindowsFn else { return nil }
+        let sids = fn(cid, 0x7, [NSNumber(value: wid)] as CFArray) as? [UInt64] ?? []
+        return !sids.isEmpty
+    }
+}
+
+func axTrusted() -> Bool {
+    AXIsProcessTrusted()
+}
+
+func requireAX(_ purpose: String) {
+    if !axTrusted() {
+        fail("Accessibility permission required to \(purpose). Grant access to your terminal in System Settings > Privacy & Security > Accessibility.", code: ExitCode.failed)
+    }
+}
+
+func axBool(_ element: AXUIElement, _ attr: String) -> Bool? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success else { return nil }
+    if let b = ref as? Bool { return b }
+    if let n = ref as? NSNumber { return n.boolValue }
+    return nil
+}
+
+func axString(_ element: AXUIElement, _ attr: String) -> String? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success else { return nil }
+    return ref as? String
+}
+
+func axPoint(_ element: AXUIElement) -> CGPoint? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &ref) == .success,
+          let val = ref, CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+    var pt = CGPoint.zero
+    return AXValueGetValue(val as! AXValue, .cgPoint, &pt) ? pt : nil
+}
+
+func axSize(_ element: AXUIElement) -> CGSize? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &ref) == .success,
+          let val = ref, CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+    var sz = CGSize.zero
+    return AXValueGetValue(val as! AXValue, .cgSize, &sz) ? sz : nil
+}
+
+func axBounds(_ element: AXUIElement) -> RectBox? {
+    guard let pt = axPoint(element), let sz = axSize(element) else { return nil }
+    return RectBox(x: Double(pt.x), y: Double(pt.y), width: Double(sz.width), height: Double(sz.height))
+}
+
+func setAXPoint(_ element: AXUIElement, _ point: CGPoint) -> AXError {
+    var pt = point
+    guard let val = AXValueCreate(.cgPoint, &pt) else { return .failure }
+    return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, val)
+}
+
+func setAXSize(_ element: AXUIElement, _ size: CGSize) -> AXError {
+    var sz = size
+    guard let val = AXValueCreate(.cgSize, &sz) else { return .failure }
+    return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, val)
+}
+
+func axIsSettable(_ element: AXUIElement, _ attr: String) -> Bool {
+    var settable: DarwinBoolean = false
+    let err = AXUIElementIsAttributeSettable(element, attr as CFString, &settable)
+    return err == .success && settable.boolValue
+}
+
+func axWindowsForPID(_ pid: Int32) -> [AXUIElement] {
+    let appEl = AXUIElementCreateApplication(pid)
+    var ref: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &ref)
+    guard err == .success, let wins = ref as? [AXUIElement] else {
+        vlog("AXUIElementCopyAttributeValue(kAXWindowsAttribute) pid=\(pid) returned \(err.rawValue)")
+        return []
+    }
+    return wins
+}
+
+func axFocusedWindowForPID(_ pid: Int32) -> AXUIElement? {
+    let appEl = AXUIElementCreateApplication(pid)
+    var ref: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &ref) == .success,
+       let el = ref {
+        return (el as! AXUIElement)
+    }
+    if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &ref) == .success,
+       let el = ref {
+        return (el as! AXUIElement)
+    }
+    return nil
+}
+
+func findAXWindow(pid: Int32, wid: UInt32, title: String) -> AXUIElement? {
+    let axWindows = axWindowsForPID(pid)
+    if axWindows.isEmpty { return nil }
+    // Primary match: exact CGWindowID via _AXUIElementGetWindow
+    for win in axWindows {
+        if let axWid = AXBridge.shared.windowID(for: win), axWid == wid {
+            return win
+        }
+    }
+    // Fallback: exact non-empty title match
+    if !title.isEmpty {
+        for win in axWindows {
+            if let t = axString(win, kAXTitleAttribute), t == title {
+                return win
+            }
+        }
+    }
+    return nil
+}
+
+func axCloseButton(_ win: AXUIElement) -> AXUIElement? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &ref) == .success,
+          let el = ref else { return nil }
+    return (el as! AXUIElement)
+}
+
+func axMinimizeButton(_ win: AXUIElement) -> AXUIElement? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(win, kAXMinimizeButtonAttribute as CFString, &ref) == .success,
+          let el = ref else { return nil }
+    return (el as! AXUIElement)
+}
+
+// MARK: - Core Data Models
+
+struct RectBox: Equatable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+
+    var center: CGPoint { CGPoint(x: x + width / 2.0, y: y + height / 2.0) }
+
+    func contains(_ pt: CGPoint) -> Bool {
+        Double(pt.x) >= x && Double(pt.x) < x + width && Double(pt.y) >= y && Double(pt.y) < y + height
+    }
+
+    func roughlyEquals(_ other: RectBox, tolerance: Double) -> Bool {
+        abs(x - other.x) <= tolerance &&
+        abs(y - other.y) <= tolerance &&
+        abs(width - other.width) <= tolerance &&
+        abs(height - other.height) <= tolerance
+    }
+
+    func sizeRoughlyEquals(_ other: RectBox, tolerance: Double) -> Bool {
+        abs(width - other.width) <= tolerance && abs(height - other.height) <= tolerance
+    }
+
+    var json: JSON {
+        .obj([
+            ("x", .num(x)),
+            ("y", .num(y)),
+            ("width", .num(width)),
+            ("height", .num(height))
+        ])
+    }
+
+    var shortDesc: String {
+        "\(Int(round(width)))x\(Int(round(height)))@(\(Int(round(x))),\(Int(round(y))))"
+    }
+}
+
+struct DisplayInfo {
+    let index: Int
+    let id: CGDirectDisplayID
+    let uuid: String
+    let name: String
+    let isMain: Bool
+    let frame: RectBox
+    let visibleFrame: RectBox
+
+    var stubJSON: JSON {
+        .obj([
+            ("index", .int(index)),
+            ("id", .int(Int(id))),
+            ("uuid", .str(uuid)),
+            ("name", .str(name)),
+            ("main", .bool(isMain))
+        ])
+    }
+}
+
+struct AppEntry {
+    let pid: Int32
+    let name: String
+    let bundleId: String?
+    let bundlePath: String?
+    let frontmost: Bool
+    let hidden: Bool
+    let policy: String
+    let windowCount: Int
+    let onscreenWindowCount: Int
+
+    var json: JSON {
+        .obj([
+            ("pid", .int(Int(pid))),
+            ("name", .str(name)),
+            ("bundle_id", bundleId.map { .str($0) } ?? .null),
+            ("frontmost", .bool(frontmost)),
+            ("hidden", .bool(hidden)),
+            ("activation_policy", .str(policy)),
+            ("window_count", .int(windowCount)),
+            ("onscreen_window_count", .int(onscreenWindowCount))
+        ])
+    }
+}
+
+struct WindowEntry {
+    let wid: UInt32
+    let pid: Int32
+    let app: String
+    let bundleId: String?
+    let title: String
+    let layer: Int
+    let alpha: Double
+    let onscreen: Bool
+    let minimized: Bool?
+    let fullscreen: Bool?
+    let bounds: RectBox
+    let displayIndex: Int
+    let displayUUID: String
+    let isFrontmostApp: Bool
+    let cgOrder: Int
+
+    var label: String {
+        let t = title.isEmpty ? "" : " — \(title)"
+        return "[\(wid)] \(app)\(t)"
+    }
+
+    var json: JSON {
+        .obj([
+            ("wid", .int(Int(wid))),
+            ("pid", .int(Int(pid))),
+            ("app", .str(app)),
+            ("bundle_id", bundleId.map { .str($0) } ?? .null),
+            ("title", .str(title)),
+            ("onscreen", .bool(onscreen)),
+            ("minimized", minimized.map { .bool($0) } ?? .null),
+            ("fullscreen", fullscreen.map { .bool($0) } ?? .null),
+            ("frontmost_app", .bool(isFrontmostApp)),
+            ("display_index", .int(displayIndex)),
+            ("display_uuid", .str(displayUUID)),
+            ("bounds", bounds.json)
+        ])
+    }
+}
+
+// MARK: - System Inspection Helpers
+
+let ignoredHelperOwners: Set<String> = [
+    "Window Server",
+    "Dock",
+    "Control Center",
+    "Notification Center",
+    "CursorUIViewService",
+    "Wallpaper",
+    "SystemUIServer",
+    "TextInputMenuAgent",
+    "AutoFill",
+    "Open and Save Panel Service",
+    "universalAccessAuthWarn",
+    "CoreServicesUIAgent"
+]
+
+let protectedSystemApps: Set<String> = [
+    "finder",
+    "dock",
+    "windowserver",
+    "window server",
+    "loginwindow",
+    "systemuiserver",
+    "controlcenter",
+    "control center"
+]
+
+let protectedSystemBundles: Set<String> = [
+    "com.apple.finder",
+    "com.apple.dock",
+    "com.apple.loginwindow",
+    "com.apple.systemuiserver",
+    "com.apple.controlcenter"
+]
+
+func displayUUIDString(for id: CGDirectDisplayID) -> String {
+    if let cf = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+       let str = CFUUIDCreateString(nil, cf) as String? {
+        return str.uppercased()
+    }
+    return "DISPLAY-\(id)"
+}
+
+func listDisplays() -> [DisplayInfo] {
+    var dCount: UInt32 = 0
+    CGGetOnlineDisplayList(0, nil, &dCount)
+    var dIDs = [CGDirectDisplayID](repeating: 0, count: Int(dCount))
+    if dCount > 0 {
+        CGGetOnlineDisplayList(dCount, &dIDs, &dCount)
+    }
+
+    let primaryHeight: Double = Double(NSScreen.screens.first(where: {
+        (($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0) == CGMainDisplayID()
+    })?.frame.height ?? CGFloat(CGDisplayPixelsHigh(CGMainDisplayID())))
+
+    var screensByID: [CGDirectDisplayID: NSScreen] = [:]
+    for s in NSScreen.screens {
+        if let num = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
+            screensByID[num] = s
+        }
+    }
+
+    var out: [DisplayInfo] = []
+    for (idx, id) in dIDs.enumerated() {
+        let uuid = displayUUIDString(for: id)
+        let isMain = CGDisplayIsMain(id) != 0
+        let isBuiltin = CGDisplayIsBuiltin(id) != 0
+        let screen = screensByID[id]
+        let name = screen?.localizedName ?? (isBuiltin ? "Built-in Display" : "Display \(id)")
+        let cgBounds = CGDisplayBounds(id)
+        let frame = RectBox(x: Double(cgBounds.origin.x), y: Double(cgBounds.origin.y),
+                            width: Double(cgBounds.size.width), height: Double(cgBounds.size.height))
+        let visFrame: RectBox
+        if let vf = screen?.visibleFrame {
+            let cgY = primaryHeight - Double(vf.origin.y + vf.height)
+            visFrame = RectBox(x: Double(vf.origin.x), y: cgY, width: Double(vf.width), height: Double(vf.height))
+        } else {
+            visFrame = frame
+        }
+        out.append(DisplayInfo(index: idx, id: id, uuid: uuid, name: name, isMain: isMain,
+                               frame: frame, visibleFrame: visFrame))
+    }
+    return out
+}
+
+func displayContaining(bounds: RectBox, in displays: [DisplayInfo]) -> DisplayInfo? {
+    let c = bounds.center
+    if let hit = displays.first(where: { $0.frame.contains(c) }) { return hit }
+    var best: (DisplayInfo, Double)? = nil
+    for d in displays {
+        let ix = max(0, min(bounds.x + bounds.width, d.frame.x + d.frame.width) - max(bounds.x, d.frame.x))
+        let iy = max(0, min(bounds.y + bounds.height, d.frame.y + d.frame.height) - max(bounds.y, d.frame.y))
+        let area = ix * iy
+        if best == nil || area > best!.1 { best = (d, area) }
+    }
+    return best?.0 ?? displays.first
+}
+
+func resolveDisplay(_ query: String, in displays: [DisplayInfo]) -> DisplayInfo {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = q.lowercased()
+
+    if lower == "main" || lower == "primary" {
+        if let d = displays.first(where: { $0.isMain }) ?? displays.first { return d }
+    }
+    if let num = UInt32(q) {
+        if let byIdx = displays.first(where: { UInt32($0.index) == num }) { return byIdx }
+        if let byID = displays.first(where: { $0.id == num }) { return byID }
+    }
+    let upper = q.uppercased()
+    let uuidMatches = displays.filter { $0.uuid == upper || $0.uuid.hasPrefix(upper) }
+    if uuidMatches.count == 1 { return uuidMatches[0] }
+    if uuidMatches.count > 1 {
+        fail("display UUID prefix '\(query)' is ambiguous", code: ExitCode.usage)
+    }
+    if let exact = displays.first(where: { $0.name.lowercased() == lower }) { return exact }
+    let subMatches = displays.filter { $0.name.lowercased().contains(lower) }
+    if subMatches.count == 1 { return subMatches[0] }
+    if subMatches.count > 1 {
+        fail("display '\(query)' is ambiguous (\(subMatches.map(\.name).joined(separator: ", ")))", code: ExitCode.usage)
+    }
+    let available = displays.map { "[\($0.index)] \($0.name) (\($0.uuid))" }.joined(separator: ", ")
+    fail("display '\(query)' not found. Online: \(available)", code: ExitCode.failed)
+}
+
+func policyName(_ p: NSApplication.ActivationPolicy) -> String {
+    switch p {
+    case .regular: return "regular"
+    case .accessory: return "accessory"
+    case .prohibited: return "prohibited"
+    @unknown default: return "unknown"
+    }
+}
+
+func collectWindows(includeAll: Bool = false, inspectAXForPIDs: Set<Int32>? = nil) -> ([WindowEntry], [DisplayInfo]) {
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let displays = listDisplays()
+    let rawCG = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+
+    var bundleCache: [Int32: String?] = [:]
+    func bundleID(for pid: Int32) -> String? {
+        if let cached = bundleCache[pid] { return cached }
+        let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        bundleCache[pid] = bid
+        return bid
+    }
+
+    // Optional AX metadata lookup (minimized / fullscreen) if AX is trusted
+    var axStateByWid: [UInt32: (minimized: Bool?, fullscreen: Bool?, title: String?)] = [:]
+    if axTrusted() {
+        var pidsToQuery: Set<Int32> = []
+        if let specific = inspectAXForPIDs {
+            pidsToQuery = specific
+        } else {
+            for w in rawCG {
+                let layer = (w[kCGWindowLayer as String] as? Int) ?? -1
+                guard layer == 0 else { continue }
+                let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+                if !includeAll && ignoredHelperOwners.contains(owner) { continue }
+                if let pid = w[kCGWindowOwnerPID as String] as? Int32 {
+                    pidsToQuery.insert(pid)
+                }
+            }
+        }
+        for pid in pidsToQuery {
+            for axWin in axWindowsForPID(pid) {
+                if let wid = AXBridge.shared.windowID(for: axWin) {
+                    let minVal = axBool(axWin, kAXMinimizedAttribute)
+                    let fsVal = axBool(axWin, "AXFullScreen")
+                    let tVal = axString(axWin, kAXTitleAttribute)
+                    axStateByWid[wid] = (minVal, fsVal, tVal)
+                }
+            }
+        }
+    }
+
+    var wins: [WindowEntry] = []
+    for (ord, info) in rawCG.enumerated() {
+        guard let wid = info[kCGWindowNumber as String] as? UInt32 else { continue }
+        let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+        if !includeAll && layer != 0 { continue }
+
+        let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+        var title = (info[kCGWindowName as String] as? String) ?? ""
+        let pid = (info[kCGWindowOwnerPID as String] as? Int32) ?? 0
+        let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+        let onscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+
+        let bDict = info[kCGWindowBounds as String] as? [String: Any]
+        let bx = (bDict?["X"] as? Double) ?? 0
+        let by = (bDict?["Y"] as? Double) ?? 0
+        let bw = (bDict?["Width"] as? Double) ?? 0
+        let bh = (bDict?["Height"] as? Double) ?? 0
+        let bounds = RectBox(x: bx, y: by, width: bw, height: bh)
+
+        let axMeta = axStateByWid[wid]
+        if title.isEmpty, let axT = axMeta?.title, !axT.isEmpty {
+            title = axT
+        }
+
+        if !includeAll {
+            if alpha <= 0.01 { continue }
+            if bw <= 1 || bh <= 1 { continue }
+            if ignoredHelperOwners.contains(owner) { continue }
+            if title.isEmpty && bw < 50 && bh < 50 { continue }
+            // Skip offscreen untitled AppKit/menu-bar backing windows that belong to no Space and no AX window
+            if !onscreen && title.isEmpty && axMeta == nil {
+                if AXBridge.shared.hasAnySpace(wid: wid) == false { continue }
+            }
+        }
+
+        let disp = displayContaining(bounds: bounds, in: displays)
+        wins.append(WindowEntry(
+            wid: wid,
+            pid: pid,
+            app: owner,
+            bundleId: bundleID(for: pid),
+            title: title,
+            layer: layer,
+            alpha: alpha,
+            onscreen: onscreen,
+            minimized: axMeta?.minimized,
+            fullscreen: axMeta?.fullscreen,
+            bounds: bounds,
+            displayIndex: disp?.index ?? 0,
+            displayUUID: disp?.uuid ?? "",
+            isFrontmostApp: pid == frontPID,
+            cgOrder: ord
+        ))
+    }
+
+    vlog("collected \(wins.count) window(s) across \(displays.count) display(s) in \(msSince(t0))ms (axTrusted=\(axTrusted()))")
+    return (wins, displays)
+}
+
+func collectRunningApps(includeAll: Bool = false) -> [AppEntry] {
+    let (wins, _) = collectWindows(includeAll: false, inspectAXForPIDs: [])
+    var totalByPID: [Int32: Int] = [:]
+    var onscreenByPID: [Int32: Int] = [:]
+    for w in wins {
+        totalByPID[w.pid, default: 0] += 1
+        if w.onscreen { onscreenByPID[w.pid, default: 0] += 1 }
+    }
+
+    let running = NSWorkspace.shared.runningApplications
+    var out: [AppEntry] = []
+    for app in running {
+        if !includeAll && app.activationPolicy != .regular { continue }
+        let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? "pid:\(app.processIdentifier)"
+        out.append(AppEntry(
+            pid: app.processIdentifier,
+            name: name,
+            bundleId: app.bundleIdentifier,
+            bundlePath: app.bundleURL?.path,
+            frontmost: app.isActive,
+            hidden: app.isHidden,
+            policy: policyName(app.activationPolicy),
+            windowCount: totalByPID[app.processIdentifier, default: 0],
+            onscreenWindowCount: onscreenByPID[app.processIdentifier, default: 0]
+        ))
+    }
+    out.sort { a, b in
+        if a.frontmost != b.frontmost { return a.frontmost }
+        return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+    }
+    return out
+}
+
+func currentWindowInfo(wid: UInt32) -> (exists: Bool, onscreen: Bool, bounds: RectBox?) {
+    let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]] ?? []
+    guard let info = list.first else { return (false, false, nil) }
+    let on = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+    let bDict = info[kCGWindowBounds as String] as? [String: Any]
+    let bounds = bDict.map {
+        RectBox(
+            x: ($0["X"] as? Double) ?? 0,
+            y: ($0["Y"] as? Double) ?? 0,
+            width: ($0["Width"] as? Double) ?? 0,
+            height: ($0["Height"] as? Double) ?? 0
+        )
+    }
+    return (true, on, bounds)
+}
+
+func topOnscreenWindowID(forPID pid: Int32? = nil) -> UInt32? {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for info in list {
+        let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+        guard layer == 0 else { continue }
+        let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+        if ignoredHelperOwners.contains(owner) { continue }
+        let wPid = (info[kCGWindowOwnerPID as String] as? Int32) ?? 0
+        if let filter = pid, wPid != filter { continue }
+        let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+        if alpha <= 0.01 { continue }
+        if let wid = info[kCGWindowNumber as String] as? UInt32 {
+            return wid
+        }
+    }
+    return nil
+}
+
+func ancestorPIDs() -> Set<Int32> {
+    var result: Set<Int32> = []
+    var cur = getpid()
+    for _ in 0..<32 {
+        if cur <= 1 || result.contains(cur) { break }
+        result.insert(cur)
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, cur]
+        let ok = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)
+        if ok != 0 || size == 0 { break }
+        cur = info.kp_eproc.e_ppid
+    }
+    return result
+}
+
+func activateApp(_ app: NSRunningApplication) -> Bool {
+    if #available(macOS 14.0, *) {
+        return app.activate()
+    } else {
+        return app.activate(options: [.activateIgnoringOtherApps])
+    }
+}
+
+// MARK: - Target Resolvers
+
+func resolveRunningApp(_ query: String) -> NSRunningApplication {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = q.lowercased()
+
+    if lower == "front" || lower == "focused" || lower == "frontmost" {
+        guard let front = NSWorkspace.shared.frontmostApplication else {
+            fail("no frontmost application found", code: ExitCode.failed)
+        }
+        return front
+    }
+
+    let all = NSWorkspace.shared.runningApplications
+    if let pid = Int32(q) {
+        if let byPID = all.first(where: { $0.processIdentifier == pid }) {
+            return byPID
+        }
+        fail("no running application with PID \(pid)", code: ExitCode.failed)
+    }
+
+    let stripped = lower.hasSuffix(".app") ? String(lower.dropLast(4)) : lower
+
+    // Exact bundle ID
+    if let exactBundle = all.first(where: { $0.bundleIdentifier?.lowercased() == stripped }) {
+        return exactBundle
+    }
+    // Exact name (prefer .regular)
+    let exactName = all.filter { ($0.localizedName ?? "").lowercased() == stripped }
+    if let reg = exactName.first(where: { $0.activationPolicy == .regular }) { return reg }
+    if let any = exactName.first { return any }
+
+    // Substring match (prefer .regular)
+    let regSub = all.filter {
+        $0.activationPolicy == .regular && (
+            ($0.localizedName ?? "").lowercased().contains(stripped) ||
+            ($0.bundleIdentifier?.lowercased().contains(stripped) ?? false)
+        )
+    }
+    if regSub.count == 1 { return regSub[0] }
+    if regSub.count > 1 {
+        let names = regSub.compactMap(\.localizedName).joined(separator: ", ")
+        fail("application '\(query)' is ambiguous (matches: \(names))", code: ExitCode.usage)
+    }
+
+    let anySub = all.filter {
+        ($0.localizedName ?? "").lowercased().contains(stripped) ||
+        ($0.bundleIdentifier?.lowercased().contains(stripped) ?? false)
+    }
+    if anySub.count == 1 { return anySub[0] }
+    if anySub.count > 1 {
+        let names = anySub.compactMap(\.localizedName).joined(separator: ", ")
+        fail("application '\(query)' is ambiguous (matches: \(names))", code: ExitCode.usage)
+    }
+
+    fail("running application '\(query)' not found. Run '\(TOOL_NAME) running' to list running apps.", code: ExitCode.failed)
+}
+
+func resolveWindow(_ query: String, titleFilter: String?, preferMinimized: Bool = false) -> (WindowEntry, [DisplayInfo]) {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = q.lowercased()
+    let (allWins, displays) = collectWindows(includeAll: false)
+    var candidates = allWins
+
+    if let tf = titleFilter?.lowercased(), !tf.isEmpty {
+        candidates = candidates.filter { $0.title.lowercased().contains(tf) }
+    }
+
+    if lower == "front" || lower == "focused" || lower == "frontmost" {
+        // Prefer AX focused window of the frontmost app if trusted
+        if axTrusted(), let frontApp = NSWorkspace.shared.frontmostApplication,
+           let axFocused = axFocusedWindowForPID(frontApp.processIdentifier),
+           let axWid = AXBridge.shared.windowID(for: axFocused),
+           let match = candidates.first(where: { $0.wid == axWid }) {
+            return (match, displays)
+        }
+        if let front = candidates.first(where: { $0.onscreen && $0.isFrontmostApp })
+            ?? candidates.first(where: { $0.onscreen }) {
+            return (front, displays)
+        }
+        fail("no onscreen frontmost window found", code: ExitCode.failed)
+    }
+
+    if let wid = UInt32(q) {
+        if let w = candidates.first(where: { $0.wid == wid }) { return (w, displays) }
+        let (fullWins, fullDisps) = collectWindows(includeAll: true)
+        if let w = fullWins.first(where: { $0.wid == wid }) { return (w, fullDisps) }
+        fail("window id \(wid) not found", code: ExitCode.failed)
+    }
+
+    let appQuery = lower.hasSuffix(".app") ? String(lower.dropLast(4)) : lower
+    let exactApp = candidates.filter { $0.app.lowercased() == appQuery }
+    let subApp = exactApp.isEmpty ? candidates.filter {
+        $0.app.lowercased().contains(appQuery) ||
+        ($0.bundleId?.lowercased().contains(appQuery) ?? false) ||
+        $0.title.lowercased().contains(appQuery)
+    } : exactApp
+
+    if !subApp.isEmpty {
+        if preferMinimized {
+            if let m = subApp.first(where: { $0.minimized == true }) { return (m, displays) }
+            if let off = subApp.first(where: { !$0.onscreen }) { return (off, displays) }
+        } else {
+            if let on = subApp.first(where: { $0.onscreen && $0.minimized != true }) { return (on, displays) }
+            if let on = subApp.first(where: { $0.onscreen }) { return (on, displays) }
+        }
+        return (subApp[0], displays)
+    }
+
+    fail("no window matching '\(query)' found. Run '\(TOOL_NAME) list' to list available windows.", code: ExitCode.failed)
+}
+
+// MARK: - Tile Presets & Dimension Parsing
+
+let tilePresetAliases: [String: String] = [
+    "left": "left",
+    "right": "right",
+    "top": "top",
+    "bottom": "bottom",
+    "maximize": "maximize",
+    "max": "maximize",
+    "full": "maximize",
+    "center": "center",
+    "top-left": "top-left",
+    "tl": "top-left",
+    "top-right": "top-right",
+    "tr": "top-right",
+    "bottom-left": "bottom-left",
+    "bl": "bottom-left",
+    "bottom-right": "bottom-right",
+    "br": "bottom-right",
+    "left-third": "left-third",
+    "center-third": "center-third",
+    "right-third": "right-third",
+    "left-two-thirds": "left-two-thirds",
+    "right-two-thirds": "right-two-thirds"
+]
+
+func canonicalTilePreset(_ raw: String) -> String? {
+    tilePresetAliases[raw.trimmingCharacters(in: .whitespaces).lowercased()]
+}
+
+func computeTileBounds(preset: String, visibleFrame vf: RectBox, current: RectBox, gap: Double) -> RectBox {
+    let g = max(0.0, gap)
+    let innerX = vf.x + g
+    let innerY = vf.y + g
+    let innerW = max(100.0, vf.width - 2.0 * g)
+    let innerH = max(100.0, vf.height - 2.0 * g)
+    let halfW = floor((innerW - g) / 2.0)
+    let halfH = floor((innerH - g) / 2.0)
+    let thirdW = floor((innerW - 2.0 * g) / 3.0)
+    let twoThirdW = floor(innerW - thirdW - g)
+
+    switch preset {
+    case "left":
+        return RectBox(x: round(innerX), y: round(innerY), width: round(halfW), height: round(innerH))
+    case "right":
+        return RectBox(x: round(innerX + innerW - halfW), y: round(innerY), width: round(halfW), height: round(innerH))
+    case "top":
+        return RectBox(x: round(innerX), y: round(innerY), width: round(innerW), height: round(halfH))
+    case "bottom":
+        return RectBox(x: round(innerX), y: round(innerY + innerH - halfH), width: round(innerW), height: round(halfH))
+    case "maximize":
+        return RectBox(x: round(innerX), y: round(innerY), width: round(innerW), height: round(innerH))
+    case "center":
+        let w = min(current.width, innerW)
+        let h = min(current.height, innerH)
+        let x = innerX + (innerW - w) / 2.0
+        let y = innerY + (innerH - h) / 2.0
+        return RectBox(x: round(x), y: round(y), width: round(w), height: round(h))
+    case "top-left":
+        return RectBox(x: round(innerX), y: round(innerY), width: round(halfW), height: round(halfH))
+    case "top-right":
+        return RectBox(x: round(innerX + innerW - halfW), y: round(innerY), width: round(halfW), height: round(halfH))
+    case "bottom-left":
+        return RectBox(x: round(innerX), y: round(innerY + innerH - halfH), width: round(halfW), height: round(halfH))
+    case "bottom-right":
+        return RectBox(x: round(innerX + innerW - halfW), y: round(innerY + innerH - halfH), width: round(halfW), height: round(halfH))
+    case "left-third":
+        return RectBox(x: round(innerX), y: round(innerY), width: round(thirdW), height: round(innerH))
+    case "center-third":
+        return RectBox(x: round(innerX + thirdW + g), y: round(innerY), width: round(thirdW), height: round(innerH))
+    case "right-third":
+        return RectBox(x: round(innerX + innerW - thirdW), y: round(innerY), width: round(thirdW), height: round(innerH))
+    case "left-two-thirds":
+        return RectBox(x: round(innerX), y: round(innerY), width: round(twoThirdW), height: round(innerH))
+    case "right-two-thirds":
+        return RectBox(x: round(innerX + innerW - twoThirdW), y: round(innerY), width: round(twoThirdW), height: round(innerH))
+    default:
+        fail("invalid tile preset '\(preset)'", code: ExitCode.usage)
+    }
+}
+
+func parseDimComponent(_ raw: String, reference: Double, current: Double) -> Double? {
+    let s = raw.trimmingCharacters(in: .whitespaces)
+    if s.isEmpty { return current }
+    if s.hasSuffix("%") {
+        guard let pct = Double(s.dropLast()), pct > 0, pct <= 100 else { return nil }
+        return round(reference * (pct / 100.0))
+    }
+    guard let px = Double(s), px > 0 else { return nil }
+    return round(px)
+}
+
+func parseSizeSpec(_ spec: String, visibleFrame: RectBox, current: RectBox) -> (width: Double, height: Double)? {
+    let normalized = spec.trimmingCharacters(in: .whitespaces).lowercased()
+    let sep: Character
+    if normalized.contains("x") {
+        sep = "x"
+    } else if normalized.contains(",") {
+        sep = ","
+    } else {
+        return nil
+    }
+    let parts = normalized.split(separator: sep, omittingEmptySubsequences: false).map(String.init)
+    guard parts.count == 2 else { return nil }
+    if parts[0].trimmingCharacters(in: .whitespaces).isEmpty &&
+       parts[1].trimmingCharacters(in: .whitespaces).isEmpty {
+        return nil
+    }
+    guard let w = parseDimComponent(parts[0], reference: visibleFrame.width, current: current.width),
+          let h = parseDimComponent(parts[1], reference: visibleFrame.height, current: current.height) else {
+        return nil
+    }
+    return (w, h)
+}
+
+func parsePointSpec(_ spec: String) -> (x: Double, y: Double)? {
+    let parts = spec.trimmingCharacters(in: .whitespaces).split(separator: ",", omittingEmptySubsequences: false).map {
+        $0.trimmingCharacters(in: .whitespaces)
+    }
+    guard parts.count == 2, let x = Double(parts[0]), let y = Double(parts[1]) else { return nil }
+    return (round(x), round(y))
+}
+
+// MARK: - Subcommands: Inspection
+
+func cmdRunning(_ args: [String]) {
+    helpTopic = "running"
+    var includeAll = false
+    var hiddenOnly = false
+    var appFilter: String? = nil
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--all":
+            includeAll = true
+        case "--hidden":
+            hiddenOnly = true
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            fail("unexpected argument '\(a)'", code: ExitCode.usage)
+        }
+        i += 1
+    }
+
+    var apps = collectRunningApps(includeAll: includeAll)
+    if hiddenOnly {
+        apps = apps.filter(\.hidden)
+    }
+    if let af = appFilter?.lowercased() {
+        let q = af.hasSuffix(".app") ? String(af.dropLast(4)) : af
+        apps = apps.filter {
+            $0.name.lowercased().contains(q) || ($0.bundleId?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    let frontName = NSWorkspace.shared.frontmostApplication?.localizedName
+
+    if jsonMode {
+        emit(.obj([
+            ("frontmost_app", frontName.map { .str($0) } ?? .null),
+            ("count", .int(apps.count)),
+            ("apps", .arr(apps.map(\.json)))
+        ]))
+        return
+    }
+
+    if apps.isEmpty {
+        say("No matching running applications.")
+        return
+    }
+
+    for app in apps {
+        let mark = app.frontmost ? paint("*", "32;1") : (app.hidden ? paint("H", "33") : " ")
+        let bid = app.bundleId ?? "(no bundle id)"
+        let winLabel = app.windowCount == 1 ? "1 win" : "\(app.windowCount) wins"
+        let hiddenTag = app.hidden ? paint(" [hidden]", "33") : ""
+        let frontTag = app.frontmost ? paint(" [front]", "36") : ""
+        say("\(mark) [\(app.pid)]  \(app.name)  \(paint(bid, "2"))  (\(winLabel))\(frontTag)\(hiddenTag)")
+    }
+}
+
+func cmdList(_ args: [String]) {
+    helpTopic = "list"
+    var appFilter: String? = nil
+    var titleFilter: String? = nil
+    var displayQuery: String? = nil
+    var onscreenOnly = false
+    var minimizedOnly = false
+    var allWindows = false
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
+        case "--title":
+            i += 1
+            guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
+            titleFilter = args[i]
+        case "-d", "--display":
+            i += 1
+            guard i < args.count else { fail("--display requires a value", code: ExitCode.usage) }
+            displayQuery = args[i]
+        case "--onscreen":
+            onscreenOnly = true
+        case "--minimized":
+            minimizedOnly = true
+        case "--all-windows":
+            allWindows = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            fail("unexpected argument '\(a)'", code: ExitCode.usage)
+        }
+        i += 1
+    }
+
+    var (wins, displays) = collectWindows(includeAll: allWindows)
+    if let dq = displayQuery {
+        let d = resolveDisplay(dq, in: displays)
+        wins = wins.filter { $0.displayUUID == d.uuid }
+    }
+    if let af = appFilter?.lowercased() {
+        let q = af.hasSuffix(".app") ? String(af.dropLast(4)) : af
+        wins = wins.filter {
+            $0.app.lowercased().contains(q) || ($0.bundleId?.lowercased().contains(q) ?? false)
+        }
+    }
+    if let tf = titleFilter?.lowercased() {
+        wins = wins.filter { $0.title.lowercased().contains(tf) }
+    }
+    if onscreenOnly {
+        wins = wins.filter(\.onscreen)
+    }
+    if minimizedOnly {
+        if !axTrusted() {
+            fail("Accessibility permission required for --minimized filtering. Grant access in System Settings > Privacy & Security > Accessibility.", code: ExitCode.failed)
+        }
+        wins = wins.filter { $0.minimized == true }
+    }
+
+    if jsonMode {
+        emit(.obj([
+            ("count", .int(wins.count)),
+            ("windows", .arr(wins.map(\.json)))
+        ]))
+        return
+    }
+
+    if wins.isEmpty {
+        say("No matching windows.")
+        return
+    }
+
+    for w in wins {
+        let mark = w.onscreen ? (w.isFrontmostApp ? paint("*", "32;1") : "*") : (w.minimized == true ? paint("m", "33") : " ")
+        let titlePart = w.title.isEmpty ? "(untitled)" : w.title
+        say("\(mark) [\(w.wid)]  D\(w.displayIndex)  \(w.bounds.shortDesc)  \(w.app) — \(titlePart)")
+    }
+}
+
+func cmdFront(_ args: [String]) {
+    helpTopic = "front"
+    for a in args {
+        if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+        fail("unexpected argument '\(a)'", code: ExitCode.usage)
+    }
+
+    let frontApp = NSWorkspace.shared.frontmostApplication
+    let apps = collectRunningApps(includeAll: true)
+    let appEntry = frontApp.flatMap { fa in apps.first(where: { $0.pid == fa.processIdentifier }) }
+    let (wins, _) = collectWindows(includeAll: false, inspectAXForPIDs: frontApp.map { [$0.processIdentifier] } ?? [])
+
+    var frontWin: WindowEntry? = nil
+    if let fa = frontApp {
+        if axTrusted(), let axFocused = axFocusedWindowForPID(fa.processIdentifier),
+           let axWid = AXBridge.shared.windowID(for: axFocused) {
+            frontWin = wins.first(where: { $0.wid == axWid })
+        }
+        if frontWin == nil {
+            frontWin = wins.first(where: { $0.pid == fa.processIdentifier && $0.onscreen })
+                ?? wins.first(where: { $0.onscreen })
+        }
+    } else {
+        frontWin = wins.first(where: { $0.onscreen })
+    }
+
+    if jsonMode {
+        emit(.obj([
+            ("app", appEntry?.json ?? .null),
+            ("window", frontWin?.json ?? .null)
+        ]))
+        return
+    }
+
+    if let a = appEntry {
+        say("App:    [\(a.pid)] \(a.name) (\(a.bundleId ?? "no bundle id"))")
+    } else {
+        say("App:    (none)")
+    }
+    if let w = frontWin {
+        let titlePart = w.title.isEmpty ? "(untitled)" : w.title
+        say("Window: [\(w.wid)] \(w.app) — \(titlePart)  (\(w.bounds.shortDesc), Display \(w.displayIndex))")
+    } else {
+        say("Window: (none)")
+    }
+}
+
+// MARK: - Subcommands: Raise & Focus
+
+func cmdRaise(_ args: [String]) {
+    helpTopic = "raise"
+    var titleFilter: String? = nil
+    var unminimize = true
+    var timeout = 3.0
+    var dryRun = false
+    var targetQuery: String? = nil
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--title":
+            i += 1
+            guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
+            titleFilter = args[i]
+        case "--no-unminimize":
+            unminimize = false
+        case "-t", "--timeout":
+            i += 1
+            guard i < args.count, let t = Double(args[i]), t > 0 else {
+                fail("--timeout requires a positive number of seconds", code: ExitCode.usage)
+            }
+            timeout = t
+        case "-n", "--dry-run":
+            dryRun = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            if targetQuery == nil { targetQuery = a }
+            else { fail("unexpected argument '\(a)'", code: ExitCode.usage) }
+        }
+        i += 1
+    }
+
+    guard let query = targetQuery else {
+        fail("raise requires an application name, bundle ID, PID, or window ID", code: ExitCode.usage)
+    }
+
+    let t0 = DispatchTime.now().uptimeNanoseconds
+
+    // Decide whether target is a specific wid or an application
+    var targetWin: WindowEntry? = nil
+    let targetApp: NSRunningApplication
+    if let wid = UInt32(query) {
+        let (allWins, _) = collectWindows(includeAll: true)
+        if let w = allWins.first(where: { $0.wid == wid }) {
+            targetWin = w
+            guard let app = NSRunningApplication(processIdentifier: w.pid) else {
+                fail("owning application (pid \(w.pid)) for window \(wid) is no longer running", code: ExitCode.failed)
+            }
+            targetApp = app
+        } else {
+            // Could be a PID if no window matched
+            targetApp = resolveRunningApp(query)
+        }
+    } else {
+        targetApp = resolveRunningApp(query)
+        let (wins, _) = collectWindows(includeAll: false, inspectAXForPIDs: [targetApp.processIdentifier])
+        var appWins = wins.filter { $0.pid == targetApp.processIdentifier }
+        if let tf = titleFilter?.lowercased(), !tf.isEmpty {
+            appWins = appWins.filter { $0.title.lowercased().contains(tf) }
+            if appWins.isEmpty {
+                fail("no window for '\(targetApp.localizedName ?? query)' matching title '\(titleFilter!)'", code: ExitCode.failed)
+            }
+        }
+        targetWin = appWins.first(where: { $0.onscreen && $0.minimized != true }) ?? appWins.first
+    }
+
+    let appName = targetApp.localizedName ?? query
+    let wasFront = targetApp.isActive
+    let wasHidden = targetApp.isHidden
+    let wasTopWid = topOnscreenWindowID()
+    let winAlreadyFront = targetWin.map { $0.wid == wasTopWid && $0.minimized != true } ?? true
+    let alreadyRaised = wasFront && !wasHidden && winAlreadyFront
+
+    if alreadyRaised {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(false)),
+                ("dry_run", .bool(dryRun)),
+                ("app", .str(appName)),
+                ("pid", .int(Int(targetApp.processIdentifier))),
+                ("bundle_id", targetApp.bundleIdentifier.map { .str($0) } ?? .null),
+                ("window", targetWin?.json ?? .null),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            let desc = targetWin.map { " (\($0.label))" } ?? ""
+            say("\(appName)\(desc) is already frontmost")
+        }
+        return
+    }
+
+    if dryRun {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(true)),
+                ("app", .str(appName)),
+                ("pid", .int(Int(targetApp.processIdentifier))),
+                ("bundle_id", targetApp.bundleIdentifier.map { .str($0) } ?? .null),
+                ("window", targetWin?.json ?? .null),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            let desc = targetWin.map { " (\($0.label))" } ?? ""
+            say("[dry-run] Would raise \(appName)\(desc)")
+        }
+        return
+    }
+
+    if targetApp.isHidden {
+        _ = targetApp.unhide()
+    }
+    _ = activateApp(targetApp)
+
+    var raisedViaAX = false
+    if let w = targetWin, axTrusted(), let axWin = findAXWindow(pid: w.pid, wid: w.wid, title: w.title) {
+        if unminimize, axBool(axWin, kAXMinimizedAttribute) == true {
+            _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+        let rErr = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+        vlog("AXRaise wid=\(w.wid) returned \(rErr.rawValue)")
+        raisedViaAX = (rErr == .success)
+    } else if targetWin != nil && !axTrusted() {
+        vlog("Accessibility not trusted; activated app via NSRunningApplication without AXRaise")
+    }
+
+    // Read-back: confirm app is active and not hidden
+    let deadline = Date().addingTimeInterval(timeout)
+    var confirmed = false
+    while true {
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let hiddenNow = targetApp.isHidden
+        if frontPID == targetApp.processIdentifier && !hiddenNow {
+            if let w = targetWin, unminimize, axTrusted(),
+               let axWin = findAXWindow(pid: w.pid, wid: w.wid, title: w.title),
+               axBool(axWin, kAXMinimizedAttribute) == true {
+                // still unminimizing
+            } else {
+                confirmed = true
+                break
+            }
+        }
+        if Date() >= deadline { break }
+        usleep(30_000)
+    }
+
+    let ms = msSince(t0)
+    if !confirmed {
+        fail("application '\(appName)' did not confirm frontmost within \(String(format: "%.1f", timeout))s",
+             code: ExitCode.unconfirmed,
+             extra: [
+                ("frontmost_app", NSWorkspace.shared.frontmostApplication?.localizedName.map { .str($0) } ?? .null),
+                ("ms", .int(ms))
+             ])
+    }
+
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("changed", .bool(true)),
+            ("dry_run", .bool(false)),
+            ("app", .str(appName)),
+            ("pid", .int(Int(targetApp.processIdentifier))),
+            ("bundle_id", targetApp.bundleIdentifier.map { .str($0) } ?? .null),
+            ("ax_raised", .bool(raisedViaAX)),
+            ("window", targetWin?.json ?? .null),
+            ("ms", .int(ms))
+        ]))
+    } else {
+        let desc = targetWin.map { " (\($0.label))" } ?? ""
+        say("Raised \(appName)\(desc) (\(ms)ms)")
+    }
+}
+
+func cmdFocus(_ args: [String]) {
+    helpTopic = "focus"
+    var titleFilter: String? = nil
+    var timeout = 3.0
+    var dryRun = false
+    var targetQuery: String? = nil
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--title":
+            i += 1
+            guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
+            titleFilter = args[i]
+        case "-t", "--timeout":
+            i += 1
+            guard i < args.count, let t = Double(args[i]), t > 0 else {
+                fail("--timeout requires a positive number of seconds", code: ExitCode.usage)
+            }
+            timeout = t
+        case "-n", "--dry-run":
+            dryRun = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            if targetQuery == nil { targetQuery = a }
+            else { fail("unexpected argument '\(a)'", code: ExitCode.usage) }
+        }
+        i += 1
+    }
+
+    guard let query = targetQuery else {
+        fail("focus requires a window ID, 'front', or application name", code: ExitCode.usage)
+    }
+
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let (win, _) = resolveWindow(query, titleFilter: titleFilter)
+    guard let app = NSRunningApplication(processIdentifier: win.pid) else {
+        fail("owning application (pid \(win.pid)) is no longer running", code: ExitCode.failed)
+    }
+
+    let wasTop = topOnscreenWindowID() == win.wid && app.isActive && !app.isHidden && win.minimized != true
+    if wasTop {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(false)),
+                ("dry_run", .bool(dryRun)),
+                ("window", win.json),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("\(win.label) is already focused")
+        }
+        return
+    }
+
+    if dryRun {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(true)),
+                ("window", win.json),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("[dry-run] Would focus \(win.label)")
+        }
+        return
+    }
+
+    requireAX("focus a specific window")
+    if app.isHidden { _ = app.unhide() }
+    guard let axWin = findAXWindow(pid: win.pid, wid: win.wid, title: win.title) else {
+        fail("could not obtain Accessibility handle for \(win.label) (it may be on an inactive Space)", code: ExitCode.failed)
+    }
+
+    if axBool(axWin, kAXMinimizedAttribute) == true {
+        _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    }
+    _ = activateApp(app)
+    _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+    _ = AXUIElementSetAttributeValue(axWin, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+
+    let deadline = Date().addingTimeInterval(timeout)
+    var confirmed = false
+    while true {
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if frontPID == win.pid && !app.isHidden {
+            let axFoc = axFocusedWindowForPID(win.pid).flatMap { AXBridge.shared.windowID(for: $0) }
+            let cgTop = topOnscreenWindowID(forPID: win.pid)
+            if axFoc == win.wid || cgTop == win.wid {
+                confirmed = true
+                break
+            }
+        }
+        if Date() >= deadline { break }
+        usleep(30_000)
+    }
+
+    let ms = msSince(t0)
+    if !confirmed {
+        fail("window \(win.label) did not confirm focus within \(String(format: "%.1f", timeout))s",
+             code: ExitCode.unconfirmed,
+             extra: [("ms", .int(ms))])
+    }
+
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("changed", .bool(true)),
+            ("dry_run", .bool(false)),
+            ("window", win.json),
+            ("ms", .int(ms))
+        ]))
+    } else {
+        say("Focused \(win.label) (\(ms)ms)")
+    }
+}
+
+// MARK: - Subcommands: Minimize / Unminimize / Close
+
+func cmdMinimize(_ args: [String], unminimize: Bool) {
+    helpTopic = unminimize ? "unminimize" : "minimize"
+    var titleFilter: String? = nil
+    var raiseAfter = false
+    var timeout = 3.0
+    var dryRun = false
+    var targetQuery: String? = nil
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--title":
+            i += 1
+            guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
+            titleFilter = args[i]
+        case "--raise":
+            if !unminimize { fail("--raise is only valid with unminimize", code: ExitCode.usage) }
+            raiseAfter = true
+        case "-t", "--timeout":
+            i += 1
+            guard i < args.count, let t = Double(args[i]), t > 0 else {
+                fail("--timeout requires a positive number of seconds", code: ExitCode.usage)
+            }
+            timeout = t
+        case "-n", "--dry-run":
+            dryRun = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            if targetQuery == nil { targetQuery = a }
+            else { fail("unexpected argument '\(a)'", code: ExitCode.usage) }
+        }
+        i += 1
+    }
+
+    let verb = unminimize ? "unminimize" : "minimize"
+    guard let query = targetQuery else {
+        fail("\(verb) requires a window ID, 'front', or application name", code: ExitCode.usage)
+    }
+
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let (win, _) = resolveWindow(query, titleFilter: titleFilter, preferMinimized: unminimize)
+    let wantMinimized = !unminimize
+
+    if !unminimize && win.fullscreen == true {
+        fail("cannot minimize fullscreen window \(win.label)", code: ExitCode.refused)
+    }
+    if let curMin = win.minimized, curMin == wantMinimized {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(false)),
+                ("dry_run", .bool(dryRun)),
+                ("minimized", .bool(curMin)),
+                ("window", win.json),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("\(win.label) is already \(wantMinimized ? "minimized" : "unminimized")")
+        }
+        return
+    }
+
+    if dryRun {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(true)),
+                ("minimized", .bool(wantMinimized)),
+                ("window", win.json),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("[dry-run] Would \(verb) \(win.label)")
+        }
+        return
+    }
+
+    requireAX("\(verb) windows")
+    guard let axWin = findAXWindow(pid: win.pid, wid: win.wid, title: win.title) else {
+        fail("could not obtain Accessibility handle for \(win.label)", code: ExitCode.failed)
+    }
+    if !unminimize && axBool(axWin, "AXFullScreen") == true {
+        fail("cannot minimize fullscreen window \(win.label)", code: ExitCode.refused)
+    }
+    if let cur = axBool(axWin, kAXMinimizedAttribute), cur == wantMinimized {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(false)),
+                ("dry_run", .bool(false)),
+                ("minimized", .bool(cur)),
+                ("window", win.json),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("\(win.label) is already \(wantMinimized ? "minimized" : "unminimized")")
+        }
+        return
+    }
+
+    let err = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, wantMinimized ? kCFBooleanTrue : kCFBooleanFalse)
+    vlog("AX set kAXMinimizedAttribute=\(wantMinimized) returned \(err.rawValue)")
+    if err != .success && wantMinimized {
+        if let btn = axMinimizeButton(axWin) {
+            let pErr = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+            vlog("fallback AXPress minimize button returned \(pErr.rawValue)")
+        }
+    }
+
+    let deadline = Date().addingTimeInterval(timeout)
+    var confirmed = false
+    var readBack: Bool? = nil
+    while true {
+        readBack = axBool(axWin, kAXMinimizedAttribute)
+        if readBack == wantMinimized {
+            confirmed = true
+            break
+        }
+        if Date() >= deadline { break }
+        usleep(40_000)
+    }
+
+    if confirmed && unminimize && raiseAfter {
+        if let app = NSRunningApplication(processIdentifier: win.pid) {
+            if app.isHidden { _ = app.unhide() }
+            _ = activateApp(app)
+        }
+        _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+    }
+
+    let ms = msSince(t0)
+    if !confirmed {
+        fail("window \(win.label) did not confirm \(wantMinimized ? "minimized" : "unminimized") within \(String(format: "%.1f", timeout))s",
+             code: ExitCode.unconfirmed,
+             extra: [
+                ("minimized", readBack.map { .bool($0) } ?? .null),
+                ("ms", .int(ms))
+             ])
+    }
+
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("changed", .bool(true)),
+            ("dry_run", .bool(false)),
+            ("minimized", .bool(wantMinimized)),
+            ("window", win.json),
+            ("ms", .int(ms))
+        ]))
+    } else {
+        say("\(unminimize ? "Unminimized" : "Minimized") \(win.label) (\(ms)ms)")
+    }
+}
+
+func cmdClose(_ args: [String]) {
+    helpTopic = "close"
+    var titleFilter: String? = nil
+    var closeAll = false
+    var force = false
+    var timeout = 3.0
+    var dryRun = false
+    var targetQuery: String? = nil
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--title":
+            i += 1
+            guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
+            titleFilter = args[i]
+        case "--all":
+            closeAll = true
+        case "--force", "-f":
+            force = true
+        case "-t", "--timeout":
+            i += 1
+            guard i < args.count, let t = Double(args[i]), t > 0 else {
+                fail("--timeout requires a positive number of seconds", code: ExitCode.usage)
+            }
+            timeout = t
+        case "-n", "--dry-run":
+            dryRun = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            if targetQuery == nil { targetQuery = a }
+            else { fail("unexpected argument '\(a)'", code: ExitCode.usage) }
+        }
+        i += 1
+    }
+
+    guard let query = targetQuery else {
+        fail("close requires a window ID, 'front', or application name", code: ExitCode.usage)
+    }
+
+    if closeAll && !force {
+        fail("refusing to close all windows of '\(query)' without --force", code: ExitCode.refused)
+    }
+
+    let t0 = DispatchTime.now().uptimeNanoseconds
+
+    var targets: [WindowEntry] = []
+    if closeAll {
+        let app = resolveRunningApp(query)
+        let (allWins, _) = collectWindows(includeAll: false, inspectAXForPIDs: [app.processIdentifier])
+        targets = allWins.filter { $0.pid == app.processIdentifier }
+        if let tf = titleFilter?.lowercased(), !tf.isEmpty {
+            targets = targets.filter { $0.title.lowercased().contains(tf) }
+        }
+        if targets.isEmpty {
+            fail("no open windows found for '\(app.localizedName ?? query)'", code: ExitCode.failed)
+        }
+    } else {
+        let (win, _) = resolveWindow(query, titleFilter: titleFilter)
+        targets = [win]
+    }
+
+    if dryRun {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(true)),
+                ("closed_count", .int(targets.count)),
+                ("windows", .arr(targets.map(\.json))),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            for w in targets { say("[dry-run] Would close \(w.label)") }
+        }
+        return
+    }
+
+    requireAX("close windows")
+
+    var axTargets: [(WindowEntry, AXUIElement)] = []
+    for w in targets {
+        guard let axWin = findAXWindow(pid: w.pid, wid: w.wid, title: w.title) else {
+            fail("could not obtain Accessibility handle for \(w.label)", code: ExitCode.failed)
+        }
+        guard let btn = axCloseButton(axWin) else {
+            fail("window \(w.label) has no close button", code: ExitCode.refused)
+        }
+        if axBool(btn, kAXEnabledAttribute) == false {
+            fail("close button is disabled on window \(w.label)", code: ExitCode.refused)
+        }
+        axTargets.append((w, btn))
+    }
+
+    for (w, btn) in axTargets {
+        let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+        vlog("AXPress close button for wid=\(w.wid) returned \(err.rawValue)")
+    }
+
+    // Read-back: wait until all targeted wids disappear from CGWindowList
+    let deadline = Date().addingTimeInterval(timeout)
+    var remaining: [WindowEntry] = targets
+    while true {
+        remaining = targets.filter { currentWindowInfo(wid: $0.wid).exists }
+        if remaining.isEmpty { break }
+        if Date() >= deadline { break }
+        usleep(40_000)
+    }
+
+    let ms = msSince(t0)
+    if !remaining.isEmpty {
+        let labels = remaining.map(\.label).joined(separator: ", ")
+        fail("window(s) did not close within \(String(format: "%.1f", timeout))s (an unsaved-changes prompt may be open): \(labels)",
+             code: ExitCode.unconfirmed,
+             extra: [
+                ("remaining", .arr(remaining.map(\.json))),
+                ("ms", .int(ms))
+             ])
+    }
+
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("changed", .bool(true)),
+            ("dry_run", .bool(false)),
+            ("closed_count", .int(targets.count)),
+            ("windows", .arr(targets.map(\.json))),
+            ("ms", .int(ms))
+        ]))
+    } else {
+        if targets.count == 1 {
+            say("Closed \(targets[0].label) (\(ms)ms)")
+        } else {
+            say("Closed \(targets.count) windows (\(ms)ms)")
+        }
+    }
+}
+
+// MARK: - Subcommands: Hide / Unhide / Quit
+
+func cmdHide(_ args: [String], unhide: Bool) {
+    helpTopic = unhide ? "unhide" : "hide"
+    var raiseAfter = false
+    var timeout = 3.0
+    var dryRun = false
+    var targetQuery: String? = nil
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--raise":
+            if !unhide { fail("--raise is only valid with unhide", code: ExitCode.usage) }
+            raiseAfter = true
+        case "-t", "--timeout":
+            i += 1
+            guard i < args.count, let t = Double(args[i]), t > 0 else {
+                fail("--timeout requires a positive number of seconds", code: ExitCode.usage)
+            }
+            timeout = t
+        case "-n", "--dry-run":
+            dryRun = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            if targetQuery == nil { targetQuery = a }
+            else { fail("unexpected argument '\(a)'", code: ExitCode.usage) }
+        }
+        i += 1
+    }
+
+    let verb = unhide ? "unhide" : "hide"
+    guard let query = targetQuery else {
+        fail("\(verb) requires an application name, bundle ID, PID, or 'front'", code: ExitCode.usage)
+    }
+
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let app = resolveRunningApp(query)
+    let appName = app.localizedName ?? query
+    let wantHidden = !unhide
+
+    if app.isHidden == wantHidden {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(false)),
+                ("dry_run", .bool(dryRun)),
+                ("app", .str(appName)),
+                ("pid", .int(Int(app.processIdentifier))),
+                ("bundle_id", app.bundleIdentifier.map { .str($0) } ?? .null),
+                ("hidden", .bool(app.isHidden)),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("\(appName) is already \(wantHidden ? "hidden" : "visible")")
+        }
+        return
+    }
+
+    if dryRun {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(true)),
+                ("app", .str(appName)),
+                ("pid", .int(Int(app.processIdentifier))),
+                ("bundle_id", app.bundleIdentifier.map { .str($0) } ?? .null),
+                ("hidden", .bool(wantHidden)),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("[dry-run] Would \(verb) \(appName) (pid \(app.processIdentifier))")
+        }
+        return
+    }
+
+    let ok = wantHidden ? app.hide() : app.unhide()
+    vlog("NSRunningApplication.\(verb)() pid=\(app.processIdentifier) returned \(ok)")
+    if unhide && raiseAfter {
+        _ = activateApp(app)
+    }
+
+    let deadline = Date().addingTimeInterval(timeout)
+    var confirmed = false
+    while true {
+        if app.isHidden == wantHidden {
+            confirmed = true
+            break
+        }
+        if Date() >= deadline { break }
+        usleep(30_000)
+    }
+
+    let ms = msSince(t0)
+    if !confirmed {
+        fail("application '\(appName)' did not confirm \(wantHidden ? "hidden" : "visible") within \(String(format: "%.1f", timeout))s",
+             code: ExitCode.unconfirmed,
+             extra: [("hidden", .bool(app.isHidden)), ("ms", .int(ms))])
+    }
+
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("changed", .bool(true)),
+            ("dry_run", .bool(false)),
+            ("app", .str(appName)),
+            ("pid", .int(Int(app.processIdentifier))),
+            ("bundle_id", app.bundleIdentifier.map { .str($0) } ?? .null),
+            ("hidden", .bool(app.isHidden)),
+            ("ms", .int(ms))
+        ]))
+    } else {
+        say("\(unhide ? "Unhid" : "Hid") \(appName) (pid \(app.processIdentifier), \(ms)ms)")
+    }
+}
+
+func cmdQuit(_ args: [String]) {
+    helpTopic = "quit"
+    var forceKill = false
+    var force = false
+    var timeout = 5.0
+    var dryRun = false
+    var targetQuery: String? = nil
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--kill":
+            forceKill = true
+        case "--force", "-f":
+            force = true
+        case "-t", "--timeout":
+            i += 1
+            guard i < args.count, let t = Double(args[i]), t > 0 else {
+                fail("--timeout requires a positive number of seconds", code: ExitCode.usage)
+            }
+            timeout = t
+        case "-n", "--dry-run":
+            dryRun = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            if targetQuery == nil { targetQuery = a }
+            else { fail("unexpected argument '\(a)'", code: ExitCode.usage) }
+        }
+        i += 1
+    }
+
+    guard let query = targetQuery else {
+        fail("quit requires an application name, bundle ID, PID, or 'front'", code: ExitCode.usage)
+    }
+
+    if forceKill && !force {
+        fail("refusing to force-kill (--kill) without --force", code: ExitCode.refused)
+    }
+
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let app = resolveRunningApp(query)
+    let appName = app.localizedName ?? query
+    let bid = app.bundleIdentifier?.lowercased() ?? ""
+
+    // Safety guards
+    if !force {
+        if protectedSystemApps.contains(appName.lowercased()) || protectedSystemBundles.contains(bid) {
+            fail("refusing to quit protected system application '\(appName)' without --force", code: ExitCode.refused)
+        }
+        let ancestors = ancestorPIDs()
+        if ancestors.contains(app.processIdentifier) {
+            fail("refusing to quit '\(appName)' (pid \(app.processIdentifier)) because it is an ancestor of \(TOOL_NAME); pass --force to override", code: ExitCode.refused)
+        }
+    }
+
+    if dryRun {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(true)),
+                ("method", .str(forceKill ? "force_terminate" : "terminate")),
+                ("app", .str(appName)),
+                ("pid", .int(Int(app.processIdentifier))),
+                ("bundle_id", app.bundleIdentifier.map { .str($0) } ?? .null),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("[dry-run] Would \(forceKill ? "force-kill" : "quit") \(appName) (pid \(app.processIdentifier))")
+        }
+        return
+    }
+
+    let ok = forceKill ? app.forceTerminate() : app.terminate()
+    vlog("NSRunningApplication.\(forceKill ? "forceTerminate" : "terminate")() pid=\(app.processIdentifier) returned \(ok)")
+
+    let deadline = Date().addingTimeInterval(timeout)
+    var confirmed = false
+    while true {
+        if app.isTerminated || (kill(app.processIdentifier, 0) != 0 && errno == ESRCH) {
+            confirmed = true
+            break
+        }
+        if Date() >= deadline { break }
+        usleep(50_000)
+    }
+
+    let ms = msSince(t0)
+    if !confirmed {
+        fail("application '\(appName)' (pid \(app.processIdentifier)) did not terminate within \(String(format: "%.1f", timeout))s (it may have an unsaved-changes dialog open)",
+             code: ExitCode.unconfirmed,
+             extra: [("terminated", .bool(false)), ("ms", .int(ms))])
+    }
+
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("changed", .bool(true)),
+            ("dry_run", .bool(false)),
+            ("method", .str(forceKill ? "force_terminate" : "terminate")),
+            ("app", .str(appName)),
+            ("pid", .int(Int(app.processIdentifier))),
+            ("bundle_id", app.bundleIdentifier.map { .str($0) } ?? .null),
+            ("terminated", .bool(true)),
+            ("ms", .int(ms))
+        ]))
+    } else {
+        say("\(forceKill ? "Force-killed" : "Quit") \(appName) (pid \(app.processIdentifier), \(ms)ms)")
+    }
+}
+
+// MARK: - Subcommands: Resize & Tile
+
+func applyWindowGeometry(win: WindowEntry, targetBounds: RectBox, movePosition: Bool,
+                         raiseWindow: Bool, timeout: Double, tolerance: Double = 20.0) -> (changed: Bool, confirmedBounds: RectBox, ms: Int) {
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    requireAX("resize or tile windows")
+
+    guard let axWin = findAXWindow(pid: win.pid, wid: win.wid, title: win.title) else {
+        fail("could not obtain Accessibility handle for \(win.label) (it may be on an inactive Space or minimized)", code: ExitCode.failed)
+    }
+    if axBool(axWin, "AXFullScreen") == true {
+        fail("cannot resize or tile fullscreen window \(win.label)", code: ExitCode.refused)
+    }
+    if !axIsSettable(axWin, kAXSizeAttribute) {
+        fail("window \(win.label) is not resizable", code: ExitCode.refused)
+    }
+    if movePosition && !axIsSettable(axWin, kAXPositionAttribute) {
+        fail("window \(win.label) is not movable", code: ExitCode.refused)
+    }
+
+    let wasBounds = axBounds(axWin) ?? win.bounds
+
+    let pt = CGPoint(x: targetBounds.x, y: targetBounds.y)
+    let sz = CGSize(width: targetBounds.width, height: targetBounds.height)
+
+    if movePosition {
+        let e1 = setAXPoint(axWin, pt)
+        let e2 = setAXSize(axWin, sz)
+        let e3 = setAXPoint(axWin, pt)
+        let e4 = setAXSize(axWin, sz)
+        vlog("AX tile/move-resize errors: pos1=\(e1.rawValue) size1=\(e2.rawValue) pos2=\(e3.rawValue) size2=\(e4.rawValue)")
+    } else {
+        let e1 = setAXSize(axWin, sz)
+        vlog("AX resize error: size=\(e1.rawValue)")
+    }
+
+    if raiseWindow {
+        if let app = NSRunningApplication(processIdentifier: win.pid) {
+            if app.isHidden { _ = app.unhide() }
+            _ = activateApp(app)
+        }
+        _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+    }
+
+    let deadline = Date().addingTimeInterval(timeout)
+    var actual = wasBounds
+    var confirmed = false
+    while true {
+        if let b = currentWindowInfo(wid: win.wid).bounds ?? axBounds(axWin) {
+            actual = b
+            let ok = movePosition
+                ? b.roughlyEquals(targetBounds, tolerance: tolerance)
+                : b.sizeRoughlyEquals(targetBounds, tolerance: tolerance)
+            if ok {
+                confirmed = true
+                break
+            }
+        }
+        if Date() >= deadline { break }
+        usleep(35_000)
+    }
+
+    let ms = msSince(t0)
+    if !confirmed {
+        fail("window \(win.label) did not confirm target bounds \(targetBounds.shortDesc) within \(String(format: "%.1f", timeout))s (actual: \(actual.shortDesc))",
+             code: ExitCode.unconfirmed,
+             extra: [
+                ("target_bounds", targetBounds.json),
+                ("actual_bounds", actual.json),
+                ("ms", .int(ms))
+             ])
+    }
+
+    let actuallyChanged = !actual.roughlyEquals(wasBounds, tolerance: 1.0)
+    return (actuallyChanged, actual, ms)
+}
+
+func cmdResize(_ args: [String]) {
+    helpTopic = "resize"
+    var titleFilter: String? = nil
+    var displayQuery: String? = nil
+    var atSpec: String? = nil
+    var centerWin = false
+    var raiseWin = false
+    var timeout = 3.0
+    var dryRun = false
+    var positional: [String] = []
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--title":
+            i += 1
+            guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
+            titleFilter = args[i]
+        case "-d", "--display":
+            i += 1
+            guard i < args.count else { fail("--display requires a value", code: ExitCode.usage) }
+            displayQuery = args[i]
+        case "--at":
+            i += 1
+            guard i < args.count else { fail("--at requires X,Y", code: ExitCode.usage) }
+            atSpec = args[i]
+        case "--center":
+            centerWin = true
+        case "--raise":
+            raiseWin = true
+        case "-t", "--timeout":
+            i += 1
+            guard i < args.count, let t = Double(args[i]), t > 0 else {
+                fail("--timeout requires a positive number of seconds", code: ExitCode.usage)
+            }
+            timeout = t
+        case "-n", "--dry-run":
+            dryRun = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            positional.append(a)
+        }
+        i += 1
+    }
+
+    if atSpec != nil && centerWin {
+        fail("--at and --center cannot be used together", code: ExitCode.usage)
+    }
+
+    guard positional.count == 2 else {
+        fail("resize requires <window> and <WxH> (e.g. 'window-tool resize front 1200x800')", code: ExitCode.usage)
+    }
+
+    let winQuery = positional[0]
+    let sizeQuery = positional[1]
+
+    var explicitOrigin: (x: Double, y: Double)? = nil
+    if let at = atSpec {
+        guard let pt = parsePointSpec(at) else {
+            fail("invalid --at '\(at)' (expected X,Y)", code: ExitCode.usage)
+        }
+        explicitOrigin = pt
+    }
+
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let (win, displays) = resolveWindow(winQuery, titleFilter: titleFilter)
+    let disp: DisplayInfo
+    if let dq = displayQuery {
+        disp = resolveDisplay(dq, in: displays)
+    } else if let cur = displays.first(where: { $0.uuid == win.displayUUID }) ?? displays.first {
+        disp = cur
+    } else {
+        fail("no online displays found", code: ExitCode.failed)
+    }
+
+    guard let parsedSize = parseSizeSpec(sizeQuery, visibleFrame: disp.visibleFrame, current: win.bounds) else {
+        fail("invalid size '\(sizeQuery)' (expected WxH, e.g. 1200x800, 80%x80%, 1200x, or x800)", code: ExitCode.usage)
+    }
+
+    let vf = disp.visibleFrame
+    var targetX = win.bounds.x
+    var targetY = win.bounds.y
+    let movePos: Bool
+    if let origin = explicitOrigin {
+        targetX = origin.x
+        targetY = origin.y
+        movePos = true
+    } else if centerWin {
+        targetX = round(vf.x + (vf.width - parsedSize.width) / 2.0)
+        targetY = round(vf.y + (vf.height - parsedSize.height) / 2.0)
+        movePos = true
+    } else {
+        movePos = false
+    }
+
+    let targetBounds = RectBox(x: targetX, y: targetY, width: parsedSize.width, height: parsedSize.height)
+    let alreadyThere = movePos
+        ? win.bounds.roughlyEquals(targetBounds, tolerance: 2.0)
+        : win.bounds.sizeRoughlyEquals(targetBounds, tolerance: 2.0)
+
+    if alreadyThere {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(false)),
+                ("dry_run", .bool(dryRun)),
+                ("window", win.json),
+                ("display", disp.stubJSON),
+                ("was_bounds", win.bounds.json),
+                ("now_bounds", win.bounds.json),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("\(win.label) is already \(win.bounds.shortDesc)")
+        }
+        return
+    }
+
+    if dryRun {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(true)),
+                ("window", win.json),
+                ("display", disp.stubJSON),
+                ("was_bounds", win.bounds.json),
+                ("target_bounds", targetBounds.json),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("[dry-run] Would resize \(win.label): \(win.bounds.shortDesc) -> \(targetBounds.shortDesc)")
+        }
+        return
+    }
+
+    let res = applyWindowGeometry(win: win, targetBounds: targetBounds, movePosition: movePos,
+                                  raiseWindow: raiseWin, timeout: timeout)
+
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("changed", .bool(res.changed)),
+            ("dry_run", .bool(false)),
+            ("window", win.json),
+            ("display", disp.stubJSON),
+            ("was_bounds", win.bounds.json),
+            ("now_bounds", res.confirmedBounds.json),
+            ("ms", .int(res.ms))
+        ]))
+    } else if !res.changed {
+        say("\(win.label) remained at \(res.confirmedBounds.shortDesc)")
+    } else {
+        say("Resized \(win.label): \(win.bounds.shortDesc) -> \(res.confirmedBounds.shortDesc) (\(res.ms)ms)")
+    }
+}
+
+func cmdTile(_ args: [String]) {
+    helpTopic = "tile"
+    var titleFilter: String? = nil
+    var displayQuery: String? = nil
+    var gap = 0.0
+    var raiseWin = false
+    var timeout = 3.0
+    var dryRun = false
+    var positional: [String] = []
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--title":
+            i += 1
+            guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
+            titleFilter = args[i]
+        case "-d", "--display":
+            i += 1
+            guard i < args.count else { fail("--display requires a value", code: ExitCode.usage) }
+            displayQuery = args[i]
+        case "--gap":
+            i += 1
+            guard i < args.count, let g = Double(args[i]), g >= 0 else {
+                fail("--gap requires a non-negative number of points", code: ExitCode.usage)
+            }
+            gap = g
+        case "--raise":
+            raiseWin = true
+        case "-t", "--timeout":
+            i += 1
+            guard i < args.count, let t = Double(args[i]), t > 0 else {
+                fail("--timeout requires a positive number of seconds", code: ExitCode.usage)
+            }
+            timeout = t
+        case "-n", "--dry-run":
+            dryRun = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            positional.append(a)
+        }
+        i += 1
+    }
+
+    let winQuery: String
+    let preset: String
+
+    if positional.isEmpty {
+        fail("tile requires a preset (left, right, top, bottom, maximize, center, ...)", code: ExitCode.usage)
+    } else if positional.count == 1 {
+        guard let p = canonicalTilePreset(positional[0]) else {
+            fail("unknown tile preset '\(positional[0])'. Valid: left, right, top, bottom, maximize, center, top-left, top-right, bottom-left, bottom-right, left-third, center-third, right-third, left-two-thirds, right-two-thirds", code: ExitCode.usage)
+        }
+        winQuery = "front"
+        preset = p
+    } else if positional.count == 2 {
+        if let p2 = canonicalTilePreset(positional[1]) {
+            winQuery = positional[0]
+            preset = p2
+        } else if let p1 = canonicalTilePreset(positional[0]) {
+            preset = p1
+            winQuery = positional[1]
+        } else {
+            fail("unknown tile preset '\(positional[1])'. Valid: left, right, top, bottom, maximize, center, top-left, top-right, bottom-left, bottom-right, left-third, center-third, right-third, left-two-thirds, right-two-thirds", code: ExitCode.usage)
+        }
+    } else {
+        fail("too many arguments for tile (expected [window] <preset>)", code: ExitCode.usage)
+    }
+
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let (win, displays) = resolveWindow(winQuery, titleFilter: titleFilter)
+    let disp: DisplayInfo
+    if let dq = displayQuery {
+        disp = resolveDisplay(dq, in: displays)
+    } else if let cur = displays.first(where: { $0.uuid == win.displayUUID }) ?? displays.first {
+        disp = cur
+    } else {
+        fail("no online displays found", code: ExitCode.failed)
+    }
+
+    let targetBounds = computeTileBounds(preset: preset, visibleFrame: disp.visibleFrame, current: win.bounds, gap: gap)
+
+    if win.bounds.roughlyEquals(targetBounds, tolerance: 2.0) {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(false)),
+                ("dry_run", .bool(dryRun)),
+                ("preset", .str(preset)),
+                ("window", win.json),
+                ("display", disp.stubJSON),
+                ("was_bounds", win.bounds.json),
+                ("now_bounds", win.bounds.json),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("\(win.label) is already tiled '\(preset)' (\(win.bounds.shortDesc))")
+        }
+        return
+    }
+
+    if dryRun {
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(true)),
+                ("preset", .str(preset)),
+                ("window", win.json),
+                ("display", disp.stubJSON),
+                ("was_bounds", win.bounds.json),
+                ("target_bounds", targetBounds.json),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("[dry-run] Would tile \(win.label) -> \(preset) on Display [\(disp.index)] \(disp.name) (\(targetBounds.shortDesc))")
+        }
+        return
+    }
+
+    let res = applyWindowGeometry(win: win, targetBounds: targetBounds, movePosition: true,
+                                  raiseWindow: raiseWin, timeout: timeout)
+
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("changed", .bool(res.changed)),
+            ("dry_run", .bool(false)),
+            ("preset", .str(preset)),
+            ("window", win.json),
+            ("display", disp.stubJSON),
+            ("was_bounds", win.bounds.json),
+            ("now_bounds", res.confirmedBounds.json),
+            ("ms", .int(res.ms))
+        ]))
+    } else if !res.changed {
+        say("\(win.label) remained at \(res.confirmedBounds.shortDesc)")
+    } else {
+        say("Tiled \(win.label) -> \(preset) on Display [\(disp.index)] \(disp.name) (\(res.confirmedBounds.shortDesc), \(res.ms)ms)")
+    }
+}
+
+// MARK: - Subcommand: Watch
+
+func cmdWatch(_ args: [String]) {
+    helpTopic = "watch"
+    var appFilter: String? = nil
+    var emitInitial = false
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
+        case "--initial":
+            emitInitial = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            fail("unexpected argument '\(a)'", code: ExitCode.usage)
+        }
+        i += 1
+    }
+
+    // Line-buffer stdout for live piping
+    setvbuf(stdout, nil, _IOLBF, 0)
+
+    let filterLower = appFilter.map { s in
+        let l = s.lowercased()
+        return l.hasSuffix(".app") ? String(l.dropLast(4)) : l
+    }
+
+    func matches(_ app: NSRunningApplication) -> Bool {
+        guard let f = filterLower else { return true }
+        let n = (app.localizedName ?? "").lowercased()
+        let b = (app.bundleIdentifier ?? "").lowercased()
+        return n.contains(f) || b.contains(f)
+    }
+
+    func emitEvent(_ event: String, app: NSRunningApplication) {
+        guard matches(app) else { return }
+        let ts = nowISO8601()
+        let name = app.localizedName ?? "pid:\(app.processIdentifier)"
+        let wid = (event == "app_activated") ? topOnscreenWindowID(forPID: app.processIdentifier) : nil
+        if jsonMode {
+            emit(.obj([
+                ("at", .str(ts)),
+                ("event", .str(event)),
+                ("pid", .int(Int(app.processIdentifier))),
+                ("app", .str(name)),
+                ("bundle_id", app.bundleIdentifier.map { .str($0) } ?? .null),
+                ("hidden", .bool(app.isHidden)),
+                ("frontmost", .bool(app.isActive)),
+                ("wid", wid.map { .int(Int($0)) } ?? .null)
+            ]))
+        } else {
+            let widPart = wid.map { " [\($0)]" } ?? ""
+            say("\(ts)  \(event)  \(name) (pid \(app.processIdentifier))\(widPart)")
+        }
+    }
+
+    if emitInitial, let front = NSWorkspace.shared.frontmostApplication {
+        emitEvent("initial", app: front)
+    }
+
+    signal(SIGINT, SIG_IGN)
+    signal(SIGTERM, SIG_IGN)
+    let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+    let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    sigInt.setEventHandler { exit(ExitCode.ok) }
+    sigTerm.setEventHandler { exit(ExitCode.ok) }
+    sigInt.resume()
+    sigTerm.resume()
+
+    let nc = NSWorkspace.shared.notificationCenter
+    let bindings: [(NSNotification.Name, String)] = [
+        (NSWorkspace.didActivateApplicationNotification, "app_activated"),
+        (NSWorkspace.didLaunchApplicationNotification, "app_launched"),
+        (NSWorkspace.didTerminateApplicationNotification, "app_terminated"),
+        (NSWorkspace.didHideApplicationNotification, "app_hidden"),
+        (NSWorkspace.didUnhideApplicationNotification, "app_unhidden")
+    ]
+    var tokens: [NSObjectProtocol] = []
+    for (notifName, eventName) in bindings {
+        let tok = nc.addObserver(forName: notifName, object: nil, queue: .main) { note in
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                emitEvent(eventName, app: app)
+            }
+        }
+        tokens.append(tok)
+    }
+    _ = tokens
+
+    vlog("watching NSWorkspace app lifecycle & focus events (Ctrl-C to stop)")
+    RunLoop.main.run()
+}
+
+// MARK: - Help Documentation
+
+func printGlobalHelp() {
+    print("""
+\(TOOL_NAME) - native macOS per-window & per-application Accessibility CLI
+
+Usage:
+  \(TOOL_NAME) <command> [options]
+
+Commands:
+  running      List running GUI apps with PID, bundle ID, hidden/frontmost, and window count (aliases: apps, ps)
+  list         List windows with wid, app, title, bounds, and display (aliases: ls, windows)
+  front        Show the frontmost application and focused window (aliases: current, focused)
+  raise        Bring an application or window to front (alias: activate)
+  focus        Focus a specific window via Accessibility
+  minimize     Minimize a window (alias: min)
+  unminimize   Restore a minimized window (aliases: unmin, restore)
+  close        Close a window cleanly via its close button
+  hide         Hide a running application
+  unhide       Unhide a hidden application (alias: show)
+  quit         Quit a running application cleanly (with safety guards)
+  resize       Resize a window to <WxH> (points or display %)
+  tile         Snap a window to a screen layout preset (left, right, top, bottom, maximize, center, ...)
+  watch        Stream live app focus and lifecycle events (NDJSON with -j)
+  version      Show tool and suite version provenance
+  help         Show help for a command
+
+Global Options:
+  -j, --json      Machine-readable single-line JSON on stdout (NDJSON for watch)
+  -v, --verbose   Emit Accessibility/CoreGraphics timings and diagnostics to stderr
+  -q, --quiet     Suppress non-essential stdout text
+  -V, --version   Show tool and suite version provenance
+  -h, --help      Show help (use '<command> --help' for subcommand details)
+
+Exit Codes:
+  0  Success / verified
+  1  Failed (missing Accessibility permission, target not found, runtime error)
+  2  Usage error (missing arguments, invalid option, ambiguous target)
+  3  Refused (safety guard tripped without --force, or fullscreen/unresizable window)
+  4  Unconfirmed / timed out (state never read back within --timeout)
+  128+N  Terminated by signal N
+
+Examples:
+  \(TOOL_NAME) running -j
+  \(TOOL_NAME) front
+  \(TOOL_NAME) raise Spotify
+  \(TOOL_NAME) focus 12345
+  \(TOOL_NAME) tile left
+  \(TOOL_NAME) tile Safari right --gap 8
+  \(TOOL_NAME) resize front 1280x800 --center
+  \(TOOL_NAME) minimize front
+  \(TOOL_NAME) hide Slack
+  \(TOOL_NAME) watch -j | jq --unbuffered -r '.app'
+""")
+}
+
+func printCommandHelp(_ cmd: String) {
+    switch cmd {
+    case "running", "apps", "ps":
+        print("""
+Usage: \(TOOL_NAME) running [options]
+
+List running GUI applications with PID, bundle ID, frontmost/hidden state, and window counts.
+
+Options:
+  --all                Include accessory/menu-bar and background apps
+  --hidden             Show only hidden applications
+  -a, --app <filter>   Filter by application name or bundle ID substring
+  -j, --json           Single-line JSON output
+  -v, --verbose        Diagnostics on stderr
+  -q, --quiet          Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) running
+  \(TOOL_NAME) running --hidden -j
+  \(TOOL_NAME) running -a Safari -j
+""")
+    case "list", "ls", "windows":
+        print("""
+Usage: \(TOOL_NAME) list [options]
+
+List windows visible to CoreGraphics (enriched with minimized/fullscreen state when Accessibility is granted).
+For cross-Space window coordinates and inactive Spaces, compose with 'spaces-tool windows -j'.
+
+Options:
+  -a, --app <filter>     Filter by app name or bundle ID substring
+  --title <substr>       Filter by window title substring
+  -d, --display <target> Filter by display (index, main, name, UUID)
+  --onscreen             Only currently onscreen windows
+  --minimized            Only minimized windows (requires Accessibility)
+  --all-windows          Include helper/non-layer-0 windows
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+
+Examples:
+  \(TOOL_NAME) list --onscreen
+  \(TOOL_NAME) list -a Firefox -j | jq -r '.windows[0].wid'
+""")
+    case "front", "current", "focused":
+        print("""
+Usage: \(TOOL_NAME) front [options]
+
+Show the currently frontmost application and its focused/frontmost window.
+
+Options:
+  -j, --json       Single-line JSON output
+  -v, --verbose    Diagnostics on stderr
+  -q, --quiet      Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) front
+  \(TOOL_NAME) front -j
+""")
+    case "raise", "activate":
+        print("""
+Usage: \(TOOL_NAME) raise <app|wid> [options]
+
+Bring an application (by name, bundle ID, PID) or specific window ID to the front
+using NSRunningApplication.activate + AXRaise, and confirm via read-back.
+
+Options:
+  --title <substr>       Narrow app window match by title substring
+  --no-unminimize        Do not deminiaturize if the matched window is minimized
+  -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
+  -n, --dry-run          Preview without changing focus
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) raise Spotify
+  \(TOOL_NAME) raise 12345
+  \(TOOL_NAME) raise Safari --title "GitHub" -j
+""")
+    case "focus":
+        print("""
+Usage: \(TOOL_NAME) focus <window> [options]
+
+Focus a specific window (<wid>, 'front', or app name) via Accessibility (AXMain + AXFocused + AXRaise)
+and verify focus via read-back.
+
+Options:
+  --title <substr>       Narrow window match by title substring
+  -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
+  -n, --dry-run          Preview without changing focus
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) focus 12345
+  \(TOOL_NAME) focus Firefox --title "Docs"
+  \(TOOL_NAME) focus "$(spaces-tool windows --app Terminal -j | jq -r '.windows[0].wid')"
+""")
+    case "minimize", "min":
+        print("""
+Usage: \(TOOL_NAME) minimize <window> [options]
+
+Minimize a window (<wid>, 'front', or app name) via Accessibility and confirm via read-back.
+Refuses (exit 3) fullscreen windows.
+
+Options:
+  --title <substr>       Narrow window match by title substring
+  -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
+  -n, --dry-run          Preview without minimizing
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) minimize front
+  \(TOOL_NAME) minimize Safari --title "Mail"
+""")
+    case "unminimize", "unmin", "restore":
+        print("""
+Usage: \(TOOL_NAME) unminimize <window> [options]
+
+Restore a minimized window (<wid> or app name) via Accessibility and confirm via read-back.
+
+Options:
+  --title <substr>       Narrow window match by title substring
+  --raise                Also raise and activate the window after restoring
+  -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
+  -n, --dry-run          Preview without restoring
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) unminimize Safari --raise
+  \(TOOL_NAME) unminimize 12345 -j
+""")
+    case "close":
+        print("""
+Usage: \(TOOL_NAME) close <window> [options]
+
+Close a window cleanly via its Accessibility close button and verify it disappears.
+Exits 4 (unconfirmed) if the app keeps the window open (e.g. unsaved changes prompt).
+
+Options:
+  --title <substr>       Narrow window match by title substring
+  --all                  Close all open windows of the matched app (requires --force)
+  -f, --force            Allow closing multiple windows with --all
+  -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
+  -n, --dry-run          Preview without closing
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) close front
+  \(TOOL_NAME) close 12345 -j
+  \(TOOL_NAME) close TextEdit --all --force
+""")
+    case "hide":
+        print("""
+Usage: \(TOOL_NAME) hide <app> [options]
+
+Hide a running application (by name, bundle ID, PID, or 'front') and confirm via read-back.
+
+Options:
+  -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
+  -n, --dry-run          Preview without hiding
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) hide Slack
+  \(TOOL_NAME) hide front -j
+""")
+    case "unhide", "show":
+        print("""
+Usage: \(TOOL_NAME) unhide <app> [options]
+
+Unhide a hidden application (by name, bundle ID, or PID) and confirm via read-back.
+
+Options:
+  --raise                Also activate and bring the app to front
+  -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
+  -n, --dry-run          Preview without unhiding
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) unhide Slack
+  \(TOOL_NAME) unhide Slack --raise -j
+""")
+    case "quit":
+        print("""
+Usage: \(TOOL_NAME) quit <app> [options]
+
+Cleanly quit a running application via NSRunningApplication.terminate() and verify process exit.
+Refuses (exit 3) protected system apps (Finder, Dock, etc.), ancestor processes, or --kill without --force.
+
+Options:
+  --kill                 Use forceTerminate() instead of graceful quit (requires --force)
+  -f, --force            Override safety guards (system app, ancestor process, or --kill)
+  -t, --timeout <sec>    Read-back timeout in seconds (default 5.0)
+  -n, --dry-run          Preview without quitting
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) quit TextEdit
+  \(TOOL_NAME) quit com.apple.Preview -j
+  \(TOOL_NAME) quit Preview --kill --force
+""")
+    case "resize":
+        print("""
+Usage: \(TOOL_NAME) resize <window> <WxH> [options]
+
+Resize a window (<wid>, 'front', or app name) via Accessibility and verify bounds via read-back.
+Size accepts points ('1200x800'), display percentages ('80%x80%'), or partial ('1200x', 'x800').
+
+Options:
+  --title <substr>       Narrow window match by title substring
+  --at <X,Y>             Also move window top-left origin to (X, Y)
+  --center               Center window on its display after resizing
+  -d, --display <target> Reference display for % sizing or --center
+  --raise                Raise window after resizing
+  -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
+  -n, --dry-run          Preview target bounds without resizing
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) resize front 1280x800 --center
+  \(TOOL_NAME) resize Safari 50%x100%
+  \(TOOL_NAME) resize 12345 1024x768 --at 100,80
+""")
+    case "tile":
+        print("""
+Usage: \(TOOL_NAME) tile [window] <preset> [options]
+
+Snap a window (<wid>, 'front', or app name; defaults to 'front') to a layout preset on its display's
+visible frame (respecting menu bar and Dock) and verify bounds via read-back.
+
+Presets:
+  Halves:    left, right, top, bottom
+  Full:      maximize (max, full), center
+  Quarters:  top-left (tl), top-right (tr), bottom-left (bl), bottom-right (br)
+  Thirds:    left-third, center-third, right-third, left-two-thirds, right-two-thirds
+
+Options:
+  --title <substr>       Narrow window match by title substring
+  -d, --display <target> Tile onto a specific display (index, main, name, UUID)
+  --gap <points>         Outer and split padding in points (default 0)
+  --raise                Raise window after tiling
+  -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
+  -n, --dry-run          Preview target bounds without moving/resizing
+  -j, --json             Single-line JSON output
+  -v, --verbose          Diagnostics on stderr
+  -q, --quiet            Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) tile left
+  \(TOOL_NAME) tile Safari right --gap 8
+  \(TOOL_NAME) tile 12345 maximize --raise
+  \(TOOL_NAME) tile front top-left -d main
+""")
+    case "watch":
+        print("""
+Usage: \(TOOL_NAME) watch [options]
+
+Zero-CPU live stream of NSWorkspace application focus and lifecycle events
+(app_activated, app_launched, app_terminated, app_hidden, app_unhidden).
+Stdout is line-buffered; exits 0 on Ctrl-C.
+
+Options:
+  -a, --app <filter>   Only emit events for matching app name or bundle ID
+  --initial            Emit an initial event for the current frontmost app on startup
+  -j, --json           Emit line-delimited JSON (NDJSON)
+  -v, --verbose        Diagnostics on stderr
+  -q, --quiet          Suppress stdout text
+
+Examples:
+  \(TOOL_NAME) watch
+  \(TOOL_NAME) watch -j | jq --unbuffered -r 'select(.event=="app_activated") | .app'
+""")
+    default:
+        printGlobalHelp()
+    }
+}
+
+// MARK: - Argument Parsing & Entrypoint
+
+func emitVersion() -> Never {
+    if jsonMode {
+        emit(.obj([
+            ("name", .str(TOOL_NAME)),
+            ("version", .str(TOOL_VERSION)),
+            ("suite", .str(SUITE_NAME)),
+            ("suite_version", .str(BUILD_SUITE_VERSION)),
+            ("commit", .str(BUILD_COMMIT)),
+            ("dirty", .bool(BUILD_DIRTY)),
+            ("built_at", .str(BUILD_UTC))
+        ]))
+    } else {
+        print(versionString())
+    }
+    exit(ExitCode.ok)
+}
+
+func main() {
+    let rawArgs = Array(CommandLine.arguments.dropFirst())
+    if rawArgs.isEmpty {
+        printGlobalHelp()
+        exit(ExitCode.usage)
+    }
+
+    var cleaned: [String] = []
+    var wantHelp = false
+    var wantVersion = false
+    var afterDoubleDash = false
+
+    for arg in rawArgs {
+        if afterDoubleDash {
+            cleaned.append(arg)
+            continue
+        }
+        if arg == "--" {
+            afterDoubleDash = true
+            cleaned.append(arg)
+            continue
+        }
+        switch arg {
+        case "-j", "--json":
+            jsonMode = true
+        case "-v", "--verbose":
+            verboseMode = true
+        case "-q", "--quiet":
+            quietMode = true
+        case "-h", "--help":
+            wantHelp = true
+        case "-V", "--version":
+            wantVersion = true
+        case "-jv", "-vj":
+            jsonMode = true; verboseMode = true
+        case "-jq", "-qj":
+            jsonMode = true; quietMode = true
+        default:
+            cleaned.append(arg)
+        }
+    }
+
+    if wantVersion { emitVersion() }
+
+    if wantHelp {
+        if let first = cleaned.first, !first.hasPrefix("-") {
+            printCommandHelp(first.lowercased())
+        } else {
+            printGlobalHelp()
+        }
+        exit(ExitCode.ok)
+    }
+
+    guard let cmd = cleaned.first?.lowercased() else {
+        printGlobalHelp()
+        exit(ExitCode.usage)
+    }
+
+    let rest = Array(cleaned.dropFirst())
+
+    switch cmd {
+    case "version":
+        emitVersion()
+    case "help":
+        if let sub = rest.first {
+            printCommandHelp(sub.lowercased())
+        } else {
+            printGlobalHelp()
+        }
+        exit(ExitCode.ok)
+    case "running", "apps", "ps":
+        cmdRunning(rest)
+    case "list", "ls", "windows":
+        cmdList(rest)
+    case "front", "current", "focused":
+        cmdFront(rest)
+    case "raise", "activate":
+        cmdRaise(rest)
+    case "focus":
+        cmdFocus(rest)
+    case "minimize", "min":
+        cmdMinimize(rest, unminimize: false)
+    case "unminimize", "unmin", "restore":
+        cmdMinimize(rest, unminimize: true)
+    case "close":
+        cmdClose(rest)
+    case "hide":
+        cmdHide(rest, unhide: false)
+    case "unhide", "show":
+        cmdHide(rest, unhide: true)
+    case "quit":
+        cmdQuit(rest)
+    case "resize":
+        cmdResize(rest)
+    case "tile":
+        cmdTile(rest)
+    case "watch":
+        cmdWatch(rest)
+    default:
+        if cmd.hasPrefix("-") {
+            fail("unknown option '\(cmd)'", code: ExitCode.usage)
+        }
+        fail("unknown command '\(cmd)'. Available: running, list, front, raise, focus, minimize, unminimize, close, hide, unhide, quit, resize, tile, watch, version, help", code: ExitCode.usage)
+    }
+}
+
+main()

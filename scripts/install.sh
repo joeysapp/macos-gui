@@ -141,6 +141,8 @@ compile_tools() {
     local sf_src="$REPO_DIR/tools/spotify-tool/spotify-tool.swift"
     local sf_bin="$REPO_DIR/tools/spotify-tool/spotify-tool"
     local sf_plist="$REPO_DIR/tools/spotify-tool/Info.plist"
+    local win_src="$REPO_DIR/tools/window-tool/window-tool.swift"
+    local win_bin="$REPO_DIR/tools/window-tool/window-tool"
 
     # `if` blocks, not `(( ! DRY_RUN )) && ...`: under `set -e` a false `&&` as a function's
     # last status aborts the script in --dry-run.
@@ -209,6 +211,13 @@ compile_tools() {
                     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __build_info -Xlinker "$BUILD_INFO_JSON"
             fi
         fi
+        if [[ -f "$win_src" ]] && needs_build "$win_src" "$win_bin"; then
+            print "🔨 Compiling native window-tool..."
+            if (( ! DRY_RUN )); then
+                swiftc -module-cache-path /tmp/mcache -O "$win_src" -o "$win_bin" \
+                    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __build_info -Xlinker "$BUILD_INFO_JSON"
+            fi
+        fi
     else
         print "⚠️  swiftc not found, skipping Swift compilation."
     fi
@@ -251,6 +260,7 @@ tools=(
     "$REPO_DIR/tools/screenshot-tool/screenshot-tool:screenshot-tool"
     "$REPO_DIR/tools/spaces-tool/spaces-tool:spaces-tool"
     "$REPO_DIR/tools/spotify-tool/spotify-tool:spotify-tool"
+    "$REPO_DIR/tools/window-tool/window-tool:window-tool"
 )
 
 # Completions to link: <source_path>:<dest_name>
@@ -265,6 +275,7 @@ completions=(
     "$REPO_DIR/tools/screenshot-tool/_screenshot-tool:_screenshot-tool"
     "$REPO_DIR/tools/spaces-tool/_spaces-tool:_spaces-tool"
     "$REPO_DIR/tools/spotify-tool/_spotify-tool:_spotify-tool"
+    "$REPO_DIR/tools/window-tool/_window-tool:_window-tool"
 )
 
 # Obsolete legacy symlinks pointing into this repo to clean up on install

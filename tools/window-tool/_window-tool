@@ -1,0 +1,245 @@
+#compdef window-tool
+
+# Zsh completion for window-tool.
+# Running apps and windows are read live from `window-tool running -j` / `list -j`.
+
+_window-tool_apps() {
+    local tool=${commands[window-tool]}
+    local -a items
+    items=(
+        'front:Frontmost active application'
+    )
+    if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
+        local json line
+        json=$("$tool" running -j 2>/dev/null)
+        while IFS= read -r line; do
+            [[ -n $line ]] && items+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    for a in d.get("apps", []):
+        name = a.get("name", "").replace(":", "\\:")
+        pid = a.get("pid", 0)
+        wc = a.get("window_count", 0)
+        tags = []
+        if a.get("frontmost"): tags.append("front")
+        if a.get("hidden"): tags.append("hidden")
+        t = (" [" + ",".join(tags) + "]") if tags else ""
+        print(f"{name}:pid {pid}, {wc} win{t}")
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null)
+    fi
+    _describe -t apps 'running application' items
+}
+
+_window-tool_windows() {
+    local tool=${commands[window-tool]}
+    local -a items
+    items=(
+        'front:Frontmost focused window'
+    )
+    if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
+        local json line
+        json=$("$tool" list -j 2>/dev/null)
+        while IFS= read -r line; do
+            [[ -n $line ]] && items+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    for w in d.get("windows", []):
+        app = w.get("app", "").replace(":", "\\:")
+        title = (w.get("title", "") or "(untitled)").replace(":", "\\:")[:50]
+        print(f"{w[\"wid\"]}:{app} — {title} (D{w[\"display_index\"]})")
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null)
+    fi
+    _describe -t windows 'window' items
+}
+
+_window-tool_targets() {
+    _window-tool_windows
+    _window-tool_apps
+}
+
+_window-tool_presets() {
+    local -a presets
+    presets=(
+        'left:Left half of visible frame'
+        'right:Right half of visible frame'
+        'top:Top half of visible frame'
+        'bottom:Bottom half of visible frame'
+        'maximize:Fill visible frame (respecting menu bar and Dock)'
+        'center:Center window keeping current size'
+        'top-left:Top-left quarter'
+        'top-right:Top-right quarter'
+        'bottom-left:Bottom-left quarter'
+        'bottom-right:Bottom-right quarter'
+        'left-third:Left third of visible frame'
+        'center-third:Center third of visible frame'
+        'right-third:Right third of visible frame'
+        'left-two-thirds:Left two-thirds of visible frame'
+        'right-two-thirds:Right two-thirds of visible frame'
+    )
+    _describe -t presets 'tile preset' presets
+}
+
+_window-tool_displays() {
+    local -a items
+    items=(
+        'main:Main (primary) display'
+        '0:Display 0'
+        '1:Display 1'
+    )
+    _describe -t displays 'display' items
+}
+
+_window-tool() {
+    local curcontext="$curcontext" state line ret=1
+    typeset -A opt_args
+
+    local -a subcmds
+    subcmds=(
+        'running:List running GUI apps with PID, bundle ID, frontmost/hidden, and window count'
+        'list:List windows with wid, app, title, bounds, and display'
+        'front:Show frontmost application and focused window'
+        'raise:Bring an application or window to front'
+        'focus:Focus a specific window via Accessibility'
+        'minimize:Minimize a window'
+        'unminimize:Restore a minimized window'
+        'close:Close a window cleanly via its close button'
+        'hide:Hide a running application'
+        'unhide:Unhide a hidden application'
+        'quit:Quit a running application cleanly (with safety guards)'
+        'resize:Resize a window to <WxH> (points or display %)'
+        'tile:Snap a window to a screen layout preset'
+        'watch:Stream live app focus and lifecycle events (NDJSON with -j)'
+        'version:Show tool and suite version provenance'
+        'help:Show help for a command'
+    )
+
+    local -a global_opts
+    global_opts=(
+        '(-j --json)'{-j,--json}'[Machine-readable single-line JSON on stdout]'
+        '(-v --verbose)'{-v,--verbose}'[Accessibility/CoreGraphics timings on stderr]'
+        '(-q --quiet)'{-q,--quiet}'[Suppress non-essential stdout text]'
+        '(-h --help)'{-h,--help}'[Show help]'
+    )
+
+    local -a tx_opts
+    tx_opts=(
+        '(-t --timeout)'{-t,--timeout}'[Read-back timeout in seconds]:seconds:(1 2 3 5 10)'
+        '(-n --dry-run)'{-n,--dry-run}'[Preview without making changes]'
+    )
+
+    _arguments -C \
+        $global_opts \
+        '(-V --version)'{-V,--version}'[Show version provenance]' \
+        '1: :->command' \
+        '*:: :->args' && ret=0
+
+    case $state in
+        command)
+            _describe -t commands 'window-tool command' subcmds && ret=0
+            ;;
+        args)
+            case $words[1] in
+                running|apps|ps)
+                    _arguments $global_opts \
+                        '--all[Include accessory/menu-bar and background apps]' \
+                        '--hidden[Only hidden applications]' \
+                        '(-a --app)'{-a,--app}'[Filter by app name or bundle ID]:app:_window-tool_apps' && ret=0
+                    ;;
+                list|ls|windows)
+                    _arguments $global_opts \
+                        '(-a --app)'{-a,--app}'[Filter by app name or bundle ID]:app:_window-tool_apps' \
+                        '--title[Filter by window title substring]:substring:' \
+                        '(-d --display)'{-d,--display}'[Filter by display]:display:_window-tool_displays' \
+                        '--onscreen[Only currently onscreen windows]' \
+                        '--minimized[Only minimized windows (requires Accessibility)]' \
+                        '--all-windows[Include helper/non-layer-0 windows]' && ret=0
+                    ;;
+                front|current|focused)
+                    _arguments $global_opts && ret=0
+                    ;;
+                raise|activate)
+                    _arguments $global_opts $tx_opts \
+                        '--title[Narrow window match by title substring]:substring:' \
+                        '--no-unminimize[Do not restore if target window is minimized]' \
+                        '1:target:_window-tool_targets' && ret=0
+                    ;;
+                focus)
+                    _arguments $global_opts $tx_opts \
+                        '--title[Narrow window match by title substring]:substring:' \
+                        '1:window:_window-tool_targets' && ret=0
+                    ;;
+                minimize|min)
+                    _arguments $global_opts $tx_opts \
+                        '--title[Narrow window match by title substring]:substring:' \
+                        '1:window:_window-tool_targets' && ret=0
+                    ;;
+                unminimize|unmin|restore)
+                    _arguments $global_opts $tx_opts \
+                        '--title[Narrow window match by title substring]:substring:' \
+                        '--raise[Raise and activate window after restoring]' \
+                        '1:window:_window-tool_targets' && ret=0
+                    ;;
+                close)
+                    _arguments $global_opts $tx_opts \
+                        '--title[Narrow window match by title substring]:substring:' \
+                        '--all[Close all open windows of matched app (requires --force)]' \
+                        '(-f --force)'{-f,--force}'[Override safety guard for --all]' \
+                        '1:window:_window-tool_targets' && ret=0
+                    ;;
+                hide)
+                    _arguments $global_opts $tx_opts \
+                        '1:app:_window-tool_apps' && ret=0
+                    ;;
+                unhide|show)
+                    _arguments $global_opts $tx_opts \
+                        '--raise[Activate app after unhiding]' \
+                        '1:app:_window-tool_apps' && ret=0
+                    ;;
+                quit)
+                    _arguments $global_opts $tx_opts \
+                        '--kill[Force-terminate instead of graceful quit (requires --force)]' \
+                        '(-f --force)'{-f,--force}'[Override safety guards]' \
+                        '1:app:_window-tool_apps' && ret=0
+                    ;;
+                resize)
+                    _arguments $global_opts $tx_opts \
+                        '--title[Narrow window match by title substring]:substring:' \
+                        '--at[Also move top-left origin to X,Y]:point:' \
+                        '--center[Center window on display after resizing]' \
+                        '(-d --display)'{-d,--display}'[Reference display for % sizing or --center]:display:_window-tool_displays' \
+                        '--raise[Raise window after resizing]' \
+                        '1:window:_window-tool_targets' \
+                        '2:size:(1280x800 1440x900 1024x768 80%x80% 50%x100%)' && ret=0
+                    ;;
+                tile)
+                    _arguments $global_opts $tx_opts \
+                        '--title[Narrow window match by title substring]:substring:' \
+                        '(-d --display)'{-d,--display}'[Display to tile onto]:display:_window-tool_displays' \
+                        '--gap[Outer and split padding in points]:points:(0 4 8 12 16)' \
+                        '--raise[Raise window after tiling]' \
+                        '1:window or preset:_window-tool_targets' \
+                        '2:preset:_window-tool_presets' && ret=0
+                    ;;
+                watch)
+                    _arguments $global_opts \
+                        '(-a --app)'{-a,--app}'[Filter events by app name or bundle ID]:app:_window-tool_apps' \
+                        '--initial[Emit initial event for current frontmost app on startup]' && ret=0
+                    ;;
+                help)
+                    _describe -t commands 'command' subcmds && ret=0
+                    ;;
+            esac
+            ;;
+    esac
+    return ret
+}
+
+_window-tool "$@"
