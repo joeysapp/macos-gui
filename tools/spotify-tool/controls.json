@@ -58,14 +58,11 @@
     },
     {
       "name": "spotify-play-uri",
-      "says": "current Spotify URI, or start playing a track, album, playlist, artist, alias, or '<track> in <context>'",
+      "says": "start playing a Spotify track, album, playlist, artist, alias, or '<track> in <context>'",
       "phrases": ["play spotify uri", "spotify uri", "play on spotify"],
       "value": "text",
       "values": "Spotify URI, open.spotify.com URL, saved alias, or '<uri> in <context-uri>'",
-      "get": ["track", "-j"],
-      "read": "track.uri",
-      "set": ["play", "{value}", "-j"],
-      "settle": 4
+      "do": ["play", "{value}", "-j"]
     },
     {
       "name": "spotify-play",

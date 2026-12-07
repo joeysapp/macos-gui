@@ -160,7 +160,7 @@ assert manifest.get("tool") == "spotify-tool", "tool must be spotify-tool"
 ctrls = manifest.get("controls", [])
 assert len(ctrls) >= 35, f"expected full sdef control coverage, got {len(ctrls)}"
 names = set()
-valid_val_re = re.compile(r"^(on-off|percent|path|text|enum:[a-z0-9|_-]+)$")
+valid_val_re = re.compile(r"^(on-off|percent|number|path|text|enum:[a-z0-9|_-]+)$")
 name_re = re.compile(r"^[a-z0-9-]+$")
 for c in ctrls:
     n = c["name"]
@@ -173,6 +173,11 @@ for c in ctrls:
     assert has_do ^ has_get, f"{n} must define either 'do' or 'get'"
     if has_do:
         assert isinstance(c["do"], list) and "-j" in c["do"], f"{n} do must include -j"
+        if any("{value}" in x for x in c["do"]):
+            assert valid_val_re.match(c.get("value", "")), f"{n} invalid value kind: {c.get('value')}"
+            assert isinstance(c.get("values"), str) and c["values"].strip(), f"{n} value-taking do needs values"
+    if "fragile" in c:
+        assert isinstance(c["fragile"], str) and c["fragile"].strip() and "\n" not in c["fragile"], f"{n} fragile must be one line"
     if has_get:
         assert isinstance(c["get"], list) and "-j" in c["get"], f"{n} get must include -j"
         assert isinstance(c.get("read"), str) and c["read"], f"{n} missing read path"
@@ -197,6 +202,11 @@ required = {
 }
 missing = required - names
 assert not missing, f"missing controls for sdef surface: {sorted(missing)}"
+
+# A context or alias never reads back as track.uri: play-uri is a value-taking do, play's read-back stands.
+play_uri = next(c for c in ctrls if c["name"] == "spotify-play-uri")
+assert play_uri.get("do") == ["play", "{value}", "-j"] and play_uri.get("value") == "text", "spotify-play-uri must be do: play {value} -j"
+assert not {"get", "read", "set", "settle"} & set(play_uri), "spotify-play-uri must not read back track.uri"
 PY
 then
     print "  ✅ controls.json schema & 100% Spotify.sdef coverage valid"
