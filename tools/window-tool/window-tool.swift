@@ -773,6 +773,97 @@ func activateApp(_ app: NSRunningApplication) -> Bool {
     }
 }
 
+// MARK: - Wildcard / Glob / Regex Pattern Matching
+
+struct StringMatcher {
+    enum Kind {
+        case matchAll
+        case regex(NSRegularExpression)
+        case plain(String)
+    }
+
+    let raw: String
+    let kind: Kind
+    let isExplicitPattern: Bool
+
+    static func compile(_ raw: String, forceRegex: Bool = false, stripAppSuffix: Bool = false) -> StringMatcher {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !forceRegex && (trimmed == "*" || trimmed == "{*}") {
+            return StringMatcher(raw: trimmed, kind: .matchAll, isExplicitPattern: true)
+        }
+        var regexBody: String? = nil
+        if forceRegex {
+            regexBody = trimmed
+        } else if trimmed.lowercased().hasPrefix("re:") {
+            regexBody = String(trimmed.dropFirst(3))
+        } else if trimmed.count >= 2 && trimmed.hasPrefix("/") {
+            if trimmed.hasSuffix("/i") && trimmed.count >= 3 {
+                regexBody = String(trimmed.dropFirst().dropLast(2))
+            } else if trimmed.hasSuffix("/") {
+                regexBody = String(trimmed.dropFirst().dropLast())
+            }
+        }
+        if let body = regexBody {
+            guard !body.isEmpty else { fail("empty regex pattern '\(raw)'", code: ExitCode.usage) }
+            guard let re = try? NSRegularExpression(pattern: body, options: [.caseInsensitive]) else {
+                fail("invalid regex pattern '\(raw)'", code: ExitCode.usage)
+            }
+            return StringMatcher(raw: trimmed, kind: .regex(re), isExplicitPattern: true)
+        }
+        if trimmed.contains("*") || trimmed.contains("?") {
+            var escaped = "^"
+            for ch in trimmed {
+                switch ch {
+                case "*": escaped += ".*"
+                case "?": escaped += "."
+                default: escaped += NSRegularExpression.escapedPattern(for: String(ch))
+                }
+            }
+            escaped += "$"
+            guard let re = try? NSRegularExpression(pattern: escaped, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+                fail("invalid wildcard pattern '\(raw)'", code: ExitCode.usage)
+            }
+            return StringMatcher(raw: trimmed, kind: .regex(re), isExplicitPattern: true)
+        }
+        var lower = trimmed.lowercased()
+        if stripAppSuffix && lower.hasSuffix(".app") {
+            lower = String(lower.dropLast(4))
+        }
+        return StringMatcher(raw: trimmed, kind: .plain(lower), isExplicitPattern: false)
+    }
+
+    func matches(_ candidate: String) -> Bool {
+        switch kind {
+        case .matchAll:
+            return true
+        case .regex(let re):
+            let range = NSRange(candidate.startIndex..., in: candidate)
+            return re.firstMatch(in: candidate, options: [], range: range) != nil
+        case .plain(let needle):
+            return candidate.lowercased().contains(needle)
+        }
+    }
+
+    func matchesExact(_ candidate: String) -> Bool {
+        switch kind {
+        case .matchAll: return true
+        case .regex: return matches(candidate)
+        case .plain(let needle): return candidate.lowercased() == needle
+        }
+    }
+}
+
+func isAllKeyword(_ s: String) -> Bool {
+    let t = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return t == "*" || t == "{*}" || t == "all"
+}
+
+func isBatchQuery(_ query: String?, forceRegex: Bool) -> Bool {
+    guard let q = query else { return false }
+    if isAllKeyword(q) { return true }
+    return StringMatcher.compile(q, forceRegex: forceRegex, stripAppSuffix: true).isExplicitPattern
+}
+
 // MARK: - Target Resolvers
 
 func resolveRunningApp(_ query: String) -> NSRunningApplication {
@@ -831,18 +922,59 @@ func resolveRunningApp(_ query: String) -> NSRunningApplication {
     fail("running application '\(query)' not found. Run '\(TOOL_NAME) running' to list running apps.", code: ExitCode.failed)
 }
 
-func resolveWindow(_ query: String, titleFilter: String?, preferMinimized: Bool = false) -> (WindowEntry, [DisplayInfo]) {
+func resolveAppsBatch(query: String?, appFilter: String?, forceRegex: Bool) -> [NSRunningApplication] {
+    let allRegular = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+    var candidates = allRegular
+
+    func applyAppMatcher(_ raw: String, to list: [NSRunningApplication]) -> [NSRunningApplication] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !forceRegex && isAllKeyword(trimmed) { return list }
+        let lower = trimmed.lowercased()
+        if !forceRegex && (lower == "front" || lower == "focused" || lower == "frontmost") {
+            return NSWorkspace.shared.frontmostApplication.map { [$0] } ?? []
+        }
+        if !forceRegex, let pid = Int32(trimmed) {
+            return NSWorkspace.shared.runningApplications.filter { $0.processIdentifier == pid }
+        }
+        let m = StringMatcher.compile(trimmed, forceRegex: forceRegex, stripAppSuffix: true)
+        if !m.isExplicitPattern {
+            let exact = list.filter {
+                m.matchesExact($0.localizedName ?? "") || ($0.bundleIdentifier.map { m.matchesExact($0) } ?? false)
+            }
+            if !exact.isEmpty { return exact }
+        }
+        let regHits = list.filter {
+            m.matches($0.localizedName ?? "") || ($0.bundleIdentifier.map { m.matches($0) } ?? false)
+        }
+        if !regHits.isEmpty { return regHits }
+        // Fallback to all running apps if an exact non-regular bundle/name was requested
+        return NSWorkspace.shared.runningApplications.filter {
+            m.matches($0.localizedName ?? "") || ($0.bundleIdentifier.map { m.matches($0) } ?? false)
+        }
+    }
+
+    if let af = appFilter, !af.isEmpty {
+        candidates = applyAppMatcher(af, to: candidates)
+    }
+    if let q = query, !q.isEmpty {
+        candidates = applyAppMatcher(q, to: candidates)
+    }
+    var seen: Set<Int32> = []
+    return candidates.filter { seen.insert($0.processIdentifier).inserted }
+}
+
+func resolveWindow(_ query: String, titleFilter: String?, forceRegex: Bool = false, preferMinimized: Bool = false) -> (WindowEntry, [DisplayInfo]) {
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
     let lower = q.lowercased()
     let (allWins, displays) = collectWindows(includeAll: false)
     var candidates = allWins
 
-    if let tf = titleFilter?.lowercased(), !tf.isEmpty {
-        candidates = candidates.filter { $0.title.lowercased().contains(tf) }
+    if let tf = titleFilter, !tf.isEmpty {
+        let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
+        candidates = candidates.filter { tm.matches($0.title) }
     }
 
-    if lower == "front" || lower == "focused" || lower == "frontmost" {
-        // Prefer AX focused window of the frontmost app if trusted
+    if !forceRegex && (lower == "front" || lower == "focused" || lower == "frontmost") {
         if axTrusted(), let frontApp = NSWorkspace.shared.frontmostApplication,
            let axFocused = axFocusedWindowForPID(frontApp.processIdentifier),
            let axWid = AXBridge.shared.windowID(for: axFocused),
@@ -856,19 +988,19 @@ func resolveWindow(_ query: String, titleFilter: String?, preferMinimized: Bool 
         fail("no onscreen frontmost window found", code: ExitCode.failed)
     }
 
-    if let wid = UInt32(q) {
+    if !forceRegex, let wid = UInt32(q) {
         if let w = candidates.first(where: { $0.wid == wid }) { return (w, displays) }
         let (fullWins, fullDisps) = collectWindows(includeAll: true)
         if let w = fullWins.first(where: { $0.wid == wid }) { return (w, fullDisps) }
         fail("window id \(wid) not found", code: ExitCode.failed)
     }
 
-    let appQuery = lower.hasSuffix(".app") ? String(lower.dropLast(4)) : lower
-    let exactApp = candidates.filter { $0.app.lowercased() == appQuery }
+    let qm = StringMatcher.compile(q, forceRegex: forceRegex, stripAppSuffix: true)
+    let exactApp = !qm.isExplicitPattern ? candidates.filter { qm.matchesExact($0.app) } : []
     let subApp = exactApp.isEmpty ? candidates.filter {
-        $0.app.lowercased().contains(appQuery) ||
-        ($0.bundleId?.lowercased().contains(appQuery) ?? false) ||
-        $0.title.lowercased().contains(appQuery)
+        qm.matches($0.app) ||
+        ($0.bundleId.map { qm.matches($0) } ?? false) ||
+        qm.matches($0.title)
     } : exactApp
 
     if !subApp.isEmpty {
@@ -883,6 +1015,64 @@ func resolveWindow(_ query: String, titleFilter: String?, preferMinimized: Bool 
     }
 
     fail("no window matching '\(query)' found. Run '\(TOOL_NAME) list' to list available windows.", code: ExitCode.failed)
+}
+
+func resolveWindowsBatch(query: String?, appFilter: String?, titleFilter: String?,
+                         forceRegex: Bool) -> ([WindowEntry], [DisplayInfo]) {
+    let (allWins, displays) = collectWindows(includeAll: false)
+    var candidates = allWins
+
+    if let af = appFilter, !af.isEmpty {
+        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
+        if !am.isExplicitPattern {
+            let exact = candidates.filter { am.matchesExact($0.app) }
+            if !exact.isEmpty {
+                candidates = exact
+            } else {
+                candidates = candidates.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
+            }
+        } else {
+            candidates = candidates.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
+        }
+    }
+    if let tf = titleFilter, !tf.isEmpty {
+        let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
+        candidates = candidates.filter { tm.matches($0.title) }
+    }
+    if let q = query, !q.isEmpty, !(!forceRegex && isAllKeyword(q)) {
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if !forceRegex && (lower == "front" || lower == "focused" || lower == "frontmost") {
+            if let front = candidates.first(where: { $0.onscreen && $0.isFrontmostApp })
+                ?? candidates.first(where: { $0.onscreen }) {
+                return ([front], displays)
+            }
+            return ([], displays)
+        }
+        if !forceRegex, let wid = UInt32(trimmed) {
+            if let w = candidates.first(where: { $0.wid == wid }) { return ([w], displays) }
+            let (fullWins, fullDisps) = collectWindows(includeAll: true)
+            if let w = fullWins.first(where: { $0.wid == wid }) { return ([w], fullDisps) }
+            return ([], displays)
+        }
+        let qm = StringMatcher.compile(trimmed, forceRegex: forceRegex, stripAppSuffix: true)
+        if !qm.isExplicitPattern {
+            let exact = candidates.filter { qm.matchesExact($0.app) }
+            if !exact.isEmpty {
+                candidates = exact
+            } else {
+                candidates = candidates.filter {
+                    qm.matches($0.app) || ($0.bundleId.map { qm.matches($0) } ?? false) || qm.matches($0.title)
+                }
+            }
+        } else {
+            candidates = candidates.filter {
+                qm.matches($0.app) || ($0.bundleId.map { qm.matches($0) } ?? false) || qm.matches($0.title)
+            }
+        }
+    }
+    var seen: Set<UInt32> = []
+    return (candidates.filter { seen.insert($0.wid).inserted }, displays)
 }
 
 // MARK: - Tile Presets & Dimension Parsing
@@ -1015,6 +1205,7 @@ func cmdRunning(_ args: [String]) {
     var includeAll = false
     var hiddenOnly = false
     var appFilter: String? = nil
+    var forceRegex = false
 
     var i = 0
     while i < args.count {
@@ -1024,6 +1215,8 @@ func cmdRunning(_ args: [String]) {
             includeAll = true
         case "--hidden":
             hiddenOnly = true
+        case "--regex":
+            forceRegex = true
         case "-a", "--app":
             i += 1
             guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
@@ -1039,10 +1232,10 @@ func cmdRunning(_ args: [String]) {
     if hiddenOnly {
         apps = apps.filter(\.hidden)
     }
-    if let af = appFilter?.lowercased() {
-        let q = af.hasSuffix(".app") ? String(af.dropLast(4)) : af
+    if let af = appFilter {
+        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
         apps = apps.filter {
-            $0.name.lowercased().contains(q) || ($0.bundleId?.lowercased().contains(q) ?? false)
+            am.matches($0.name) || ($0.bundleId.map { am.matches($0) } ?? false)
         }
     }
 
@@ -1080,6 +1273,7 @@ func cmdList(_ args: [String]) {
     var onscreenOnly = false
     var minimizedOnly = false
     var allWindows = false
+    var forceRegex = false
 
     var i = 0
     while i < args.count {
@@ -1093,6 +1287,8 @@ func cmdList(_ args: [String]) {
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
+        case "--regex":
+            forceRegex = true
         case "-d", "--display":
             i += 1
             guard i < args.count else { fail("--display requires a value", code: ExitCode.usage) }
@@ -1115,14 +1311,13 @@ func cmdList(_ args: [String]) {
         let d = resolveDisplay(dq, in: displays)
         wins = wins.filter { $0.displayUUID == d.uuid }
     }
-    if let af = appFilter?.lowercased() {
-        let q = af.hasSuffix(".app") ? String(af.dropLast(4)) : af
-        wins = wins.filter {
-            $0.app.lowercased().contains(q) || ($0.bundleId?.lowercased().contains(q) ?? false)
-        }
+    if let af = appFilter {
+        let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
+        wins = wins.filter { am.matches($0.app) || ($0.bundleId.map { am.matches($0) } ?? false) }
     }
-    if let tf = titleFilter?.lowercased() {
-        wins = wins.filter { $0.title.lowercased().contains(tf) }
+    if let tf = titleFilter {
+        let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
+        wins = wins.filter { tm.matches($0.title) }
     }
     if onscreenOnly {
         wins = wins.filter(\.onscreen)
@@ -1205,7 +1400,10 @@ func cmdFront(_ args: [String]) {
 
 func cmdRaise(_ args: [String]) {
     helpTopic = "raise"
+    var appFilter: String? = nil
     var titleFilter: String? = nil
+    var selectAll = false
+    var forceRegex = false
     var unminimize = true
     var timeout = 3.0
     var dryRun = false
@@ -1215,10 +1413,18 @@ func cmdRaise(_ args: [String]) {
     while i < args.count {
         let a = args[i]
         switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
         case "--title":
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
+        case "--all":
+            selectAll = true
+        case "--regex":
+            forceRegex = true
         case "--no-unminimize":
             unminimize = false
         case "-t", "--timeout":
@@ -1237,11 +1443,86 @@ func cmdRaise(_ args: [String]) {
         i += 1
     }
 
-    guard let query = targetQuery else {
-        fail("raise requires an application name, bundle ID, PID, or window ID", code: ExitCode.usage)
+    guard targetQuery != nil || appFilter != nil || selectAll else {
+        fail("raise requires an application name, bundle ID, PID, window ID, '*', --app, or --all", code: ExitCode.usage)
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
+    let isBatch = selectAll || appFilter != nil || forceRegex || isBatchQuery(targetQuery, forceRegex: forceRegex)
+    if isBatch {
+        let (wins, _) = resolveWindowsBatch(query: targetQuery, appFilter: appFilter, titleFilter: titleFilter, forceRegex: forceRegex)
+        let apps = wins.isEmpty ? resolveAppsBatch(query: targetQuery, appFilter: appFilter, forceRegex: forceRegex) : []
+        if wins.isEmpty && apps.isEmpty {
+            fail("no windows or applications matched selector", code: ExitCode.failed)
+        }
+        if dryRun {
+            let ms = msSince(t0)
+            if jsonMode {
+                emit(.obj([
+                    ("success", .bool(true)),
+                    ("batch", .bool(true)),
+                    ("changed", .bool(true)),
+                    ("dry_run", .bool(true)),
+                    ("matched", .int(wins.isEmpty ? apps.count : wins.count)),
+                    ("windows", .arr(wins.map(\.json))),
+                    ("ms", .int(ms))
+                ]))
+            } else {
+                say("[dry-run] Would raise \(wins.isEmpty ? "\(apps.count) app(s)" : "\(wins.count) window(s)")")
+            }
+            return
+        }
+        var raisedCount = 0
+        var lastApp: NSRunningApplication? = nil
+        if !wins.isEmpty {
+            for w in wins {
+                if let app = NSRunningApplication(processIdentifier: w.pid) {
+                    if app.isHidden { _ = app.unhide() }
+                    _ = activateApp(app)
+                    lastApp = app
+                }
+                if axTrusted(), let axWin = findAXWindow(pid: w.pid, wid: w.wid, title: w.title) {
+                    if unminimize, axBool(axWin, kAXMinimizedAttribute) == true {
+                        _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    }
+                    _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                }
+                raisedCount += 1
+            }
+        } else {
+            for app in apps {
+                if app.isHidden { _ = app.unhide() }
+                _ = activateApp(app)
+                lastApp = app
+                raisedCount += 1
+            }
+        }
+        if let app = lastApp {
+            let deadline = Date().addingTimeInterval(timeout)
+            while NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier && Date() < deadline {
+                usleep(30_000)
+            }
+        }
+        let ms = msSince(t0)
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("batch", .bool(true)),
+                ("changed", .bool(raisedCount > 0)),
+                ("dry_run", .bool(false)),
+                ("matched", .int(raisedCount)),
+                ("raised_count", .int(raisedCount)),
+                ("windows", .arr(wins.map(\.json))),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("Raised \(raisedCount) target(s) (\(ms)ms)")
+        }
+        return
+    }
+
+    let query = targetQuery!
 
     // Decide whether target is a specific wid or an application
     var targetWin: WindowEntry? = nil
@@ -1255,17 +1536,17 @@ func cmdRaise(_ args: [String]) {
             }
             targetApp = app
         } else {
-            // Could be a PID if no window matched
             targetApp = resolveRunningApp(query)
         }
     } else {
         targetApp = resolveRunningApp(query)
         let (wins, _) = collectWindows(includeAll: false, inspectAXForPIDs: [targetApp.processIdentifier])
         var appWins = wins.filter { $0.pid == targetApp.processIdentifier }
-        if let tf = titleFilter?.lowercased(), !tf.isEmpty {
-            appWins = appWins.filter { $0.title.lowercased().contains(tf) }
+        if let tf = titleFilter, !tf.isEmpty {
+            let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
+            appWins = appWins.filter { tm.matches($0.title) }
             if appWins.isEmpty {
-                fail("no window for '\(targetApp.localizedName ?? query)' matching title '\(titleFilter!)'", code: ExitCode.failed)
+                fail("no window for '\(targetApp.localizedName ?? query)' matching title '\(tf)'", code: ExitCode.failed)
             }
         }
         targetWin = appWins.first(where: { $0.onscreen && $0.minimized != true }) ?? appWins.first
@@ -1387,6 +1668,7 @@ func cmdRaise(_ args: [String]) {
 func cmdFocus(_ args: [String]) {
     helpTopic = "focus"
     var titleFilter: String? = nil
+    var forceRegex = false
     var timeout = 3.0
     var dryRun = false
     var targetQuery: String? = nil
@@ -1399,6 +1681,8 @@ func cmdFocus(_ args: [String]) {
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
+        case "--regex":
+            forceRegex = true
         case "-t", "--timeout":
             i += 1
             guard i < args.count, let t = Double(args[i]), t > 0 else {
@@ -1420,7 +1704,7 @@ func cmdFocus(_ args: [String]) {
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
-    let (win, _) = resolveWindow(query, titleFilter: titleFilter)
+    let (win, _) = resolveWindow(query, titleFilter: titleFilter, forceRegex: forceRegex)
     guard let app = NSRunningApplication(processIdentifier: win.pid) else {
         fail("owning application (pid \(win.pid)) is no longer running", code: ExitCode.failed)
     }
@@ -1512,7 +1796,10 @@ func cmdFocus(_ args: [String]) {
 
 func cmdMinimize(_ args: [String], unminimize: Bool) {
     helpTopic = unminimize ? "unminimize" : "minimize"
+    var appFilter: String? = nil
     var titleFilter: String? = nil
+    var selectAll = false
+    var forceRegex = false
     var raiseAfter = false
     var timeout = 3.0
     var dryRun = false
@@ -1522,10 +1809,18 @@ func cmdMinimize(_ args: [String], unminimize: Bool) {
     while i < args.count {
         let a = args[i]
         switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
         case "--title":
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
+        case "--all":
+            selectAll = true
+        case "--regex":
+            forceRegex = true
         case "--raise":
             if !unminimize { fail("--raise is only valid with unminimize", code: ExitCode.usage) }
             raiseAfter = true
@@ -1546,13 +1841,131 @@ func cmdMinimize(_ args: [String], unminimize: Bool) {
     }
 
     let verb = unminimize ? "unminimize" : "minimize"
-    guard let query = targetQuery else {
-        fail("\(verb) requires a window ID, 'front', or application name", code: ExitCode.usage)
+    guard targetQuery != nil || appFilter != nil || selectAll else {
+        fail("\(verb) requires a window ID, 'front', application name, '*', --app, or --all", code: ExitCode.usage)
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
-    let (win, _) = resolveWindow(query, titleFilter: titleFilter, preferMinimized: unminimize)
     let wantMinimized = !unminimize
+    let isBatch = selectAll || appFilter != nil || forceRegex || isBatchQuery(targetQuery, forceRegex: forceRegex)
+
+    if isBatch {
+        let (matched, _) = resolveWindowsBatch(query: targetQuery, appFilter: appFilter, titleFilter: titleFilter, forceRegex: forceRegex)
+        guard !matched.isEmpty else {
+            fail("no windows matched selector", code: ExitCode.failed)
+        }
+        var eligible: [WindowEntry] = []
+        var unchanged: [WindowEntry] = []
+        var skipped: [(WindowEntry, String)] = []
+        for w in matched {
+            if !unminimize && w.fullscreen == true {
+                skipped.append((w, "fullscreen"))
+            } else if let m = w.minimized, m == wantMinimized {
+                unchanged.append(w)
+            } else {
+                eligible.append(w)
+            }
+        }
+        if eligible.isEmpty && unchanged.isEmpty {
+            fail("all \(skipped.count) matched window(s) were ineligible to \(verb)", code: ExitCode.refused)
+        }
+        func skipJSON() -> JSON {
+            .arr(skipped.map { (w, r) in .obj([("wid", .int(Int(w.wid))), ("app", .str(w.app)), ("reason", .str(r))]) })
+        }
+        if dryRun || eligible.isEmpty {
+            let ms = msSince(t0)
+            if jsonMode {
+                emit(.obj([
+                    ("success", .bool(true)),
+                    ("batch", .bool(true)),
+                    ("changed", .bool(!eligible.isEmpty)),
+                    ("dry_run", .bool(dryRun)),
+                    ("minimized", .bool(wantMinimized)),
+                    ("matched", .int(matched.count)),
+                    ("changed_count", .int(eligible.count)),
+                    ("unchanged_count", .int(unchanged.count)),
+                    ("skipped_count", .int(skipped.count)),
+                    ("windows", .arr(eligible.map(\.json))),
+                    ("skipped", skipJSON()),
+                    ("ms", .int(ms))
+                ]))
+            } else if dryRun {
+                say("[dry-run] Matched \(matched.count) window(s): would \(verb) \(eligible.count), unchanged \(unchanged.count), skipped \(skipped.count)")
+            } else {
+                say("All \(unchanged.count) matched window(s) are already \(wantMinimized ? "minimized" : "unminimized")")
+            }
+            return
+        }
+        requireAX("\(verb) windows")
+        var changedWins: [WindowEntry] = []
+        var unconfirmedWins: [WindowEntry] = []
+        for w in eligible {
+            guard let axWin = findAXWindow(pid: w.pid, wid: w.wid, title: w.title) else {
+                skipped.append((w, "no_ax_handle"))
+                continue
+            }
+            if !unminimize && axBool(axWin, "AXFullScreen") == true {
+                skipped.append((w, "fullscreen"))
+                continue
+            }
+            if let cur = axBool(axWin, kAXMinimizedAttribute), cur == wantMinimized {
+                unchanged.append(w)
+                continue
+            }
+            let err = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, wantMinimized ? kCFBooleanTrue : kCFBooleanFalse)
+            if err != .success && wantMinimized, let btn = axMinimizeButton(axWin) {
+                _ = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+            }
+            let deadline = Date().addingTimeInterval(timeout)
+            var ok = false
+            while true {
+                if axBool(axWin, kAXMinimizedAttribute) == wantMinimized { ok = true; break }
+                if Date() >= deadline { break }
+                usleep(35_000)
+            }
+            if ok {
+                if unminimize && raiseAfter {
+                    if let app = NSRunningApplication(processIdentifier: w.pid) {
+                        if app.isHidden { _ = app.unhide() }
+                        _ = activateApp(app)
+                    }
+                    _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                }
+                changedWins.append(w)
+            } else {
+                unconfirmedWins.append(w)
+            }
+        }
+        let ms = msSince(t0)
+        if !unconfirmedWins.isEmpty {
+            fail("\(unconfirmedWins.count) window(s) did not confirm \(wantMinimized ? "minimized" : "unminimized") within \(String(format: "%.1f", timeout))s",
+                 code: ExitCode.unconfirmed,
+                 extra: [("batch", .bool(true)), ("unconfirmed", .arr(unconfirmedWins.map(\.json))), ("ms", .int(ms))])
+        }
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("batch", .bool(true)),
+                ("changed", .bool(!changedWins.isEmpty)),
+                ("dry_run", .bool(false)),
+                ("minimized", .bool(wantMinimized)),
+                ("matched", .int(matched.count)),
+                ("changed_count", .int(changedWins.count)),
+                ("unchanged_count", .int(unchanged.count)),
+                ("skipped_count", .int(skipped.count)),
+                ("windows", .arr(changedWins.map(\.json))),
+                ("skipped", skipJSON()),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("\(unminimize ? "Unminimized" : "Minimized") \(changedWins.count) window(s) (unchanged: \(unchanged.count), skipped: \(skipped.count), \(ms)ms)")
+        }
+        return
+    }
+
+    let query = targetQuery!
+    let (win, _) = resolveWindow(query, titleFilter: titleFilter, forceRegex: forceRegex, preferMinimized: unminimize)
 
     if !unminimize && win.fullscreen == true {
         fail("cannot minimize fullscreen window \(win.label)", code: ExitCode.refused)
@@ -1672,8 +2085,10 @@ func cmdMinimize(_ args: [String], unminimize: Bool) {
 
 func cmdClose(_ args: [String]) {
     helpTopic = "close"
+    var appFilter: String? = nil
     var titleFilter: String? = nil
     var closeAll = false
+    var forceRegex = false
     var force = false
     var timeout = 3.0
     var dryRun = false
@@ -1683,12 +2098,18 @@ func cmdClose(_ args: [String]) {
     while i < args.count {
         let a = args[i]
         switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
         case "--title":
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
         case "--all":
             closeAll = true
+        case "--regex":
+            forceRegex = true
         case "--force", "-f":
             force = true
         case "-t", "--timeout":
@@ -1707,29 +2128,26 @@ func cmdClose(_ args: [String]) {
         i += 1
     }
 
-    guard let query = targetQuery else {
-        fail("close requires a window ID, 'front', or application name", code: ExitCode.usage)
+    guard targetQuery != nil || appFilter != nil || closeAll else {
+        fail("close requires a window ID, 'front', application name, '*', --app, or --all", code: ExitCode.usage)
     }
 
-    if closeAll && !force {
-        fail("refusing to close all windows of '\(query)' without --force", code: ExitCode.refused)
+    let isBatch = closeAll || appFilter != nil || forceRegex || isBatchQuery(targetQuery, forceRegex: forceRegex)
+    if isBatch && !force {
+        fail("refusing to close multiple/wildcard windows without --force", code: ExitCode.refused)
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
 
     var targets: [WindowEntry] = []
-    if closeAll {
-        let app = resolveRunningApp(query)
-        let (allWins, _) = collectWindows(includeAll: false, inspectAXForPIDs: [app.processIdentifier])
-        targets = allWins.filter { $0.pid == app.processIdentifier }
-        if let tf = titleFilter?.lowercased(), !tf.isEmpty {
-            targets = targets.filter { $0.title.lowercased().contains(tf) }
+    if isBatch {
+        let (matched, _) = resolveWindowsBatch(query: targetQuery, appFilter: appFilter, titleFilter: titleFilter, forceRegex: forceRegex)
+        if matched.isEmpty {
+            fail("no open windows matched selector", code: ExitCode.failed)
         }
-        if targets.isEmpty {
-            fail("no open windows found for '\(app.localizedName ?? query)'", code: ExitCode.failed)
-        }
+        targets = matched
     } else {
-        let (win, _) = resolveWindow(query, titleFilter: titleFilter)
+        let (win, _) = resolveWindow(targetQuery!, titleFilter: titleFilter, forceRegex: forceRegex)
         targets = [win]
     }
 
@@ -1814,6 +2232,9 @@ func cmdClose(_ args: [String]) {
 
 func cmdHide(_ args: [String], unhide: Bool) {
     helpTopic = unhide ? "unhide" : "hide"
+    var appFilter: String? = nil
+    var selectAll = false
+    var forceRegex = false
     var raiseAfter = false
     var timeout = 3.0
     var dryRun = false
@@ -1823,6 +2244,14 @@ func cmdHide(_ args: [String], unhide: Bool) {
     while i < args.count {
         let a = args[i]
         switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
+        case "--all":
+            selectAll = true
+        case "--regex":
+            forceRegex = true
         case "--raise":
             if !unhide { fail("--raise is only valid with unhide", code: ExitCode.usage) }
             raiseAfter = true
@@ -1843,14 +2272,90 @@ func cmdHide(_ args: [String], unhide: Bool) {
     }
 
     let verb = unhide ? "unhide" : "hide"
-    guard let query = targetQuery else {
-        fail("\(verb) requires an application name, bundle ID, PID, or 'front'", code: ExitCode.usage)
+    guard targetQuery != nil || appFilter != nil || selectAll else {
+        fail("\(verb) requires an application name, bundle ID, PID, 'front', '*', --app, or --all", code: ExitCode.usage)
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
+    let wantHidden = !unhide
+    let isBatch = selectAll || appFilter != nil || forceRegex || isBatchQuery(targetQuery, forceRegex: forceRegex)
+
+    if isBatch {
+        let matched = resolveAppsBatch(query: targetQuery, appFilter: appFilter, forceRegex: forceRegex)
+        guard !matched.isEmpty else {
+            fail("no running applications matched selector", code: ExitCode.failed)
+        }
+        let toChange = matched.filter { $0.isHidden != wantHidden }
+        let unchanged = matched.filter { $0.isHidden == wantHidden }
+        func appStub(_ a: NSRunningApplication) -> JSON {
+            .obj([
+                ("pid", .int(Int(a.processIdentifier))),
+                ("app", .str(a.localizedName ?? "pid:\(a.processIdentifier)")),
+                ("bundle_id", a.bundleIdentifier.map { .str($0) } ?? .null),
+                ("hidden", .bool(a.isHidden))
+            ])
+        }
+        if dryRun || toChange.isEmpty {
+            let ms = msSince(t0)
+            if jsonMode {
+                emit(.obj([
+                    ("success", .bool(true)),
+                    ("batch", .bool(true)),
+                    ("changed", .bool(!toChange.isEmpty)),
+                    ("dry_run", .bool(dryRun)),
+                    ("hidden", .bool(wantHidden)),
+                    ("matched", .int(matched.count)),
+                    ("changed_count", .int(toChange.count)),
+                    ("unchanged_count", .int(unchanged.count)),
+                    ("apps", .arr(toChange.map(appStub))),
+                    ("ms", .int(ms))
+                ]))
+            } else if dryRun {
+                say("[dry-run] Matched \(matched.count) app(s): would \(verb) \(toChange.count), unchanged \(unchanged.count)")
+            } else {
+                say("All \(unchanged.count) matched app(s) are already \(wantHidden ? "hidden" : "visible")")
+            }
+            return
+        }
+        for app in toChange {
+            _ = wantHidden ? app.hide() : app.unhide()
+            if unhide && raiseAfter { _ = activateApp(app) }
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        var pending = toChange
+        while !pending.isEmpty {
+            pending = pending.filter { $0.isHidden != wantHidden }
+            if pending.isEmpty || Date() >= deadline { break }
+            usleep(30_000)
+        }
+        let ms = msSince(t0)
+        if !pending.isEmpty {
+            fail("\(pending.count) app(s) did not confirm \(wantHidden ? "hidden" : "visible") within \(String(format: "%.1f", timeout))s",
+                 code: ExitCode.unconfirmed,
+                 extra: [("batch", .bool(true)), ("unconfirmed", .arr(pending.map(appStub))), ("ms", .int(ms))])
+        }
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("batch", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(false)),
+                ("hidden", .bool(wantHidden)),
+                ("matched", .int(matched.count)),
+                ("changed_count", .int(toChange.count)),
+                ("unchanged_count", .int(unchanged.count)),
+                ("apps", .arr(toChange.map(appStub))),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("\(unhide ? "Unhid" : "Hid") \(toChange.count) app(s) (unchanged: \(unchanged.count), \(ms)ms)")
+        }
+        return
+    }
+
+    let query = targetQuery!
     let app = resolveRunningApp(query)
     let appName = app.localizedName ?? query
-    let wantHidden = !unhide
 
     if app.isHidden == wantHidden {
         let ms = msSince(t0)
@@ -1932,6 +2437,9 @@ func cmdHide(_ args: [String], unhide: Bool) {
 
 func cmdQuit(_ args: [String]) {
     helpTopic = "quit"
+    var appFilter: String? = nil
+    var selectAll = false
+    var forceRegex = false
     var forceKill = false
     var force = false
     var timeout = 5.0
@@ -1942,6 +2450,14 @@ func cmdQuit(_ args: [String]) {
     while i < args.count {
         let a = args[i]
         switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
+        case "--all":
+            selectAll = true
+        case "--regex":
+            forceRegex = true
         case "--kill":
             forceKill = true
         case "--force", "-f":
@@ -1962,8 +2478,8 @@ func cmdQuit(_ args: [String]) {
         i += 1
     }
 
-    guard let query = targetQuery else {
-        fail("quit requires an application name, bundle ID, PID, or 'front'", code: ExitCode.usage)
+    guard targetQuery != nil || appFilter != nil || selectAll else {
+        fail("quit requires an application name, bundle ID, PID, 'front', '*', --app, or --all", code: ExitCode.usage)
     }
 
     if forceKill && !force {
@@ -1971,6 +2487,102 @@ func cmdQuit(_ args: [String]) {
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
+    let isBatch = selectAll || appFilter != nil || forceRegex || isBatchQuery(targetQuery, forceRegex: forceRegex)
+
+    if isBatch {
+        if !force {
+            fail("refusing to quit multiple/wildcard applications without --force", code: ExitCode.refused)
+        }
+        let matched = resolveAppsBatch(query: targetQuery, appFilter: appFilter, forceRegex: forceRegex)
+        guard !matched.isEmpty else {
+            fail("no running applications matched selector", code: ExitCode.failed)
+        }
+        let ancestors = ancestorPIDs()
+        var targets: [NSRunningApplication] = []
+        var skipped: [(NSRunningApplication, String)] = []
+        for app in matched {
+            let name = (app.localizedName ?? "").lowercased()
+            let bid = app.bundleIdentifier?.lowercased() ?? ""
+            if protectedSystemApps.contains(name) || protectedSystemBundles.contains(bid) {
+                skipped.append((app, "protected_system_app"))
+            } else if ancestors.contains(app.processIdentifier) {
+                skipped.append((app, "ancestor_process"))
+            } else {
+                targets.append(app)
+            }
+        }
+        func appStub(_ a: NSRunningApplication) -> JSON {
+            .obj([
+                ("pid", .int(Int(a.processIdentifier))),
+                ("app", .str(a.localizedName ?? "pid:\(a.processIdentifier)")),
+                ("bundle_id", a.bundleIdentifier.map { .str($0) } ?? .null)
+            ])
+        }
+        let skippedJSON = JSON.arr(skipped.map { (a, r) in
+            .obj([("pid", .int(Int(a.processIdentifier))), ("app", .str(a.localizedName ?? "pid:\(a.processIdentifier)")), ("reason", .str(r))])
+        })
+        if targets.isEmpty {
+            fail("all \(skipped.count) matched application(s) are protected system/ancestor apps",
+                 code: ExitCode.refused, extra: [("skipped", skippedJSON)])
+        }
+        if dryRun {
+            let ms = msSince(t0)
+            if jsonMode {
+                emit(.obj([
+                    ("success", .bool(true)),
+                    ("batch", .bool(true)),
+                    ("changed", .bool(true)),
+                    ("dry_run", .bool(true)),
+                    ("method", .str(forceKill ? "force_terminate" : "terminate")),
+                    ("matched", .int(matched.count)),
+                    ("quit_count", .int(targets.count)),
+                    ("skipped_count", .int(skipped.count)),
+                    ("apps", .arr(targets.map(appStub))),
+                    ("skipped", skippedJSON),
+                    ("ms", .int(ms))
+                ]))
+            } else {
+                say("[dry-run] Would \(forceKill ? "force-kill" : "quit") \(targets.count) app(s) (skipped \(skipped.count) protected/ancestor)")
+            }
+            return
+        }
+        for app in targets {
+            _ = forceKill ? app.forceTerminate() : app.terminate()
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        var pending = targets
+        while !pending.isEmpty {
+            pending = pending.filter { !($0.isTerminated || (kill($0.processIdentifier, 0) != 0 && errno == ESRCH)) }
+            if pending.isEmpty || Date() >= deadline { break }
+            usleep(50_000)
+        }
+        let ms = msSince(t0)
+        if !pending.isEmpty {
+            fail("\(pending.count) app(s) did not terminate within \(String(format: "%.1f", timeout))s",
+                 code: ExitCode.unconfirmed,
+                 extra: [("batch", .bool(true)), ("remaining", .arr(pending.map(appStub))), ("ms", .int(ms))])
+        }
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("batch", .bool(true)),
+                ("changed", .bool(true)),
+                ("dry_run", .bool(false)),
+                ("method", .str(forceKill ? "force_terminate" : "terminate")),
+                ("matched", .int(matched.count)),
+                ("quit_count", .int(targets.count)),
+                ("skipped_count", .int(skipped.count)),
+                ("apps", .arr(targets.map(appStub))),
+                ("skipped", skippedJSON),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("\(forceKill ? "Force-killed" : "Quit") \(targets.count) app(s) (skipped \(skipped.count), \(ms)ms)")
+        }
+        return
+    }
+
+    let query = targetQuery!
     let app = resolveRunningApp(query)
     let appName = app.localizedName ?? query
     let bid = app.bundleIdentifier?.lowercased() ?? ""
@@ -2123,7 +2735,10 @@ func applyWindowGeometry(win: WindowEntry, targetBounds: RectBox, movePosition: 
 
 func cmdResize(_ args: [String]) {
     helpTopic = "resize"
+    var appFilter: String? = nil
     var titleFilter: String? = nil
+    var selectAll = false
+    var forceRegex = false
     var displayQuery: String? = nil
     var atSpec: String? = nil
     var centerWin = false
@@ -2136,10 +2751,18 @@ func cmdResize(_ args: [String]) {
     while i < args.count {
         let a = args[i]
         switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
         case "--title":
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
+        case "--all":
+            selectAll = true
+        case "--regex":
+            forceRegex = true
         case "-d", "--display":
             i += 1
             guard i < args.count else { fail("--display requires a value", code: ExitCode.usage) }
@@ -2171,12 +2794,26 @@ func cmdResize(_ args: [String]) {
         fail("--at and --center cannot be used together", code: ExitCode.usage)
     }
 
-    guard positional.count == 2 else {
-        fail("resize requires <window> and <WxH> (e.g. 'window-tool resize front 1200x800')", code: ExitCode.usage)
+    let hasBatchFlags = selectAll || appFilter != nil
+    let winQuery: String?
+    let sizeQuery: String
+    if hasBatchFlags {
+        if positional.count == 1 {
+            winQuery = nil
+            sizeQuery = positional[0]
+        } else if positional.count == 2 {
+            winQuery = positional[0]
+            sizeQuery = positional[1]
+        } else {
+            fail("resize requires <WxH> (e.g. 'window-tool resize --app Terminal 1200x800')", code: ExitCode.usage)
+        }
+    } else {
+        guard positional.count == 2 else {
+            fail("resize requires <window> and <WxH> (e.g. 'window-tool resize front 1200x800')", code: ExitCode.usage)
+        }
+        winQuery = positional[0]
+        sizeQuery = positional[1]
     }
-
-    let winQuery = positional[0]
-    let sizeQuery = positional[1]
 
     var explicitOrigin: (x: Double, y: Double)? = nil
     if let at = atSpec {
@@ -2187,7 +2824,154 @@ func cmdResize(_ args: [String]) {
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
-    let (win, displays) = resolveWindow(winQuery, titleFilter: titleFilter)
+    let isBatch = hasBatchFlags || forceRegex || isBatchQuery(winQuery, forceRegex: forceRegex)
+    if isBatch {
+        let (matched, displays) = resolveWindowsBatch(query: winQuery, appFilter: appFilter, titleFilter: titleFilter, forceRegex: forceRegex)
+        guard !matched.isEmpty else {
+            fail("no windows matched selector", code: ExitCode.failed)
+        }
+        struct Plan {
+            let win: WindowEntry
+            let disp: DisplayInfo
+            let targetBounds: RectBox
+            let movePos: Bool
+            let alreadyThere: Bool
+        }
+        var plans: [Plan] = []
+        var skipped: [(WindowEntry, String)] = []
+        for win in matched {
+            if win.fullscreen == true {
+                skipped.append((win, "fullscreen"))
+                continue
+            }
+            let disp: DisplayInfo
+            if let dq = displayQuery {
+                disp = resolveDisplay(dq, in: displays)
+            } else if let cur = displays.first(where: { $0.uuid == win.displayUUID }) ?? displays.first {
+                disp = cur
+            } else {
+                fail("no online displays found", code: ExitCode.failed)
+            }
+            guard let parsedSize = parseSizeSpec(sizeQuery, visibleFrame: disp.visibleFrame, current: win.bounds) else {
+                fail("invalid size '\(sizeQuery)' (expected WxH, e.g. 1200x800, 80%x80%, 1200x, or x800)", code: ExitCode.usage)
+            }
+            let vf = disp.visibleFrame
+            var tx = win.bounds.x
+            var ty = win.bounds.y
+            let movePos: Bool
+            if let origin = explicitOrigin {
+                tx = origin.x; ty = origin.y; movePos = true
+            } else if centerWin {
+                tx = round(vf.x + (vf.width - parsedSize.width) / 2.0)
+                ty = round(vf.y + (vf.height - parsedSize.height) / 2.0)
+                movePos = true
+            } else {
+                movePos = false
+            }
+            let tb = RectBox(x: tx, y: ty, width: parsedSize.width, height: parsedSize.height)
+            let already = movePos ? win.bounds.roughlyEquals(tb, tolerance: 2.0) : win.bounds.sizeRoughlyEquals(tb, tolerance: 2.0)
+            plans.append(Plan(win: win, disp: disp, targetBounds: tb, movePos: movePos, alreadyThere: already))
+        }
+        let toChange = plans.filter { !$0.alreadyThere }
+        let unchanged = plans.filter { $0.alreadyThere }
+        func skipJSON() -> JSON {
+            .arr(skipped.map { (w, r) in .obj([("wid", .int(Int(w.wid))), ("app", .str(w.app)), ("reason", .str(r))]) })
+        }
+        if toChange.isEmpty && unchanged.isEmpty {
+            fail("all \(skipped.count) matched window(s) were ineligible to resize", code: ExitCode.refused, extra: [("skipped", skipJSON())])
+        }
+        if dryRun || toChange.isEmpty {
+            let ms = msSince(t0)
+            if jsonMode {
+                emit(.obj([
+                    ("success", .bool(true)),
+                    ("batch", .bool(true)),
+                    ("changed", .bool(!toChange.isEmpty)),
+                    ("dry_run", .bool(dryRun)),
+                    ("matched", .int(matched.count)),
+                    ("changed_count", .int(toChange.count)),
+                    ("unchanged_count", .int(unchanged.count)),
+                    ("skipped_count", .int(skipped.count)),
+                    ("windows", .arr(toChange.map { .obj([("wid", .int(Int($0.win.wid))), ("app", .str($0.win.app)), ("was_bounds", $0.win.bounds.json), ("target_bounds", $0.targetBounds.json)]) })),
+                    ("skipped", skipJSON()),
+                    ("ms", .int(ms))
+                ]))
+            } else if dryRun {
+                say("[dry-run] Matched \(matched.count) window(s): would resize \(toChange.count), unchanged \(unchanged.count), skipped \(skipped.count)")
+            } else {
+                say("All \(unchanged.count) matched window(s) are already at target size")
+            }
+            return
+        }
+        requireAX("resize windows")
+        var resizedJSON: [JSON] = []
+        var unconfirmed: [WindowEntry] = []
+        for p in toChange {
+            guard let axWin = findAXWindow(pid: p.win.pid, wid: p.win.wid, title: p.win.title) else {
+                skipped.append((p.win, "no_ax_handle")); continue
+            }
+            if axBool(axWin, "AXFullScreen") == true { skipped.append((p.win, "fullscreen")); continue }
+            if !axIsSettable(axWin, kAXSizeAttribute) { skipped.append((p.win, "not_resizable")); continue }
+            let pt = CGPoint(x: p.targetBounds.x, y: p.targetBounds.y)
+            let sz = CGSize(width: p.targetBounds.width, height: p.targetBounds.height)
+            if p.movePos {
+                _ = setAXPoint(axWin, pt); _ = setAXSize(axWin, sz); _ = setAXPoint(axWin, pt); _ = setAXSize(axWin, sz)
+            } else {
+                _ = setAXSize(axWin, sz)
+            }
+            if raiseWin {
+                if let app = NSRunningApplication(processIdentifier: p.win.pid) {
+                    if app.isHidden { _ = app.unhide() }
+                    _ = activateApp(app)
+                }
+                _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            }
+            let deadline = Date().addingTimeInterval(timeout)
+            var actual = p.win.bounds
+            var ok = false
+            while true {
+                if let b = currentWindowInfo(wid: p.win.wid).bounds ?? axBounds(axWin) {
+                    actual = b
+                    if p.movePos ? b.roughlyEquals(p.targetBounds, tolerance: 20.0) : b.sizeRoughlyEquals(p.targetBounds, tolerance: 20.0) {
+                        ok = true; break
+                    }
+                }
+                if Date() >= deadline { break }
+                usleep(35_000)
+            }
+            if ok {
+                resizedJSON.append(.obj([("wid", .int(Int(p.win.wid))), ("app", .str(p.win.app)), ("was_bounds", p.win.bounds.json), ("now_bounds", actual.json)]))
+            } else {
+                unconfirmed.append(p.win)
+            }
+        }
+        let ms = msSince(t0)
+        if !unconfirmed.isEmpty {
+            fail("\(unconfirmed.count) window(s) did not confirm resize within \(String(format: "%.1f", timeout))s",
+                 code: ExitCode.unconfirmed, extra: [("batch", .bool(true)), ("unconfirmed", .arr(unconfirmed.map(\.json))), ("ms", .int(ms))])
+        }
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("batch", .bool(true)),
+                ("changed", .bool(!resizedJSON.isEmpty)),
+                ("dry_run", .bool(false)),
+                ("matched", .int(matched.count)),
+                ("changed_count", .int(resizedJSON.count)),
+                ("unchanged_count", .int(unchanged.count)),
+                ("skipped_count", .int(skipped.count)),
+                ("windows", .arr(resizedJSON)),
+                ("skipped", skipJSON()),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("Resized \(resizedJSON.count) window(s) (unchanged: \(unchanged.count), skipped: \(skipped.count), \(ms)ms)")
+        }
+        return
+    }
+
+    let (win, displays) = resolveWindow(winQuery!, titleFilter: titleFilter, forceRegex: forceRegex)
     let disp: DisplayInfo
     if let dq = displayQuery {
         disp = resolveDisplay(dq, in: displays)
@@ -2283,7 +3067,10 @@ func cmdResize(_ args: [String]) {
 
 func cmdTile(_ args: [String]) {
     helpTopic = "tile"
+    var appFilter: String? = nil
     var titleFilter: String? = nil
+    var selectAll = false
+    var forceRegex = false
     var displayQuery: String? = nil
     var gap = 0.0
     var raiseWin = false
@@ -2295,10 +3082,18 @@ func cmdTile(_ args: [String]) {
     while i < args.count {
         let a = args[i]
         switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
         case "--title":
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
+        case "--all":
+            selectAll = true
+        case "--regex":
+            forceRegex = true
         case "-d", "--display":
             i += 1
             guard i < args.count else { fail("--display requires a value", code: ExitCode.usage) }
@@ -2326,7 +3121,8 @@ func cmdTile(_ args: [String]) {
         i += 1
     }
 
-    let winQuery: String
+    let hasBatchFlags = selectAll || appFilter != nil
+    let winQuery: String?
     let preset: String
 
     if positional.isEmpty {
@@ -2335,7 +3131,7 @@ func cmdTile(_ args: [String]) {
         guard let p = canonicalTilePreset(positional[0]) else {
             fail("unknown tile preset '\(positional[0])'. Valid: left, right, top, bottom, maximize, center, top-left, top-right, bottom-left, bottom-right, left-third, center-third, right-third, left-two-thirds, right-two-thirds", code: ExitCode.usage)
         }
-        winQuery = "front"
+        winQuery = hasBatchFlags ? nil : "front"
         preset = p
     } else if positional.count == 2 {
         if let p2 = canonicalTilePreset(positional[1]) {
@@ -2352,7 +3148,133 @@ func cmdTile(_ args: [String]) {
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
-    let (win, displays) = resolveWindow(winQuery, titleFilter: titleFilter)
+    let isBatch = hasBatchFlags || forceRegex || isBatchQuery(winQuery, forceRegex: forceRegex)
+    if isBatch {
+        let (matched, displays) = resolveWindowsBatch(query: winQuery, appFilter: appFilter, titleFilter: titleFilter, forceRegex: forceRegex)
+        guard !matched.isEmpty else {
+            fail("no windows matched selector", code: ExitCode.failed)
+        }
+        struct Plan {
+            let win: WindowEntry
+            let disp: DisplayInfo
+            let targetBounds: RectBox
+            let alreadyThere: Bool
+        }
+        var plans: [Plan] = []
+        var skipped: [(WindowEntry, String)] = []
+        for win in matched {
+            if win.fullscreen == true {
+                skipped.append((win, "fullscreen")); continue
+            }
+            let disp: DisplayInfo
+            if let dq = displayQuery {
+                disp = resolveDisplay(dq, in: displays)
+            } else if let cur = displays.first(where: { $0.uuid == win.displayUUID }) ?? displays.first {
+                disp = cur
+            } else {
+                fail("no online displays found", code: ExitCode.failed)
+            }
+            let tb = computeTileBounds(preset: preset, visibleFrame: disp.visibleFrame, current: win.bounds, gap: gap)
+            plans.append(Plan(win: win, disp: disp, targetBounds: tb, alreadyThere: win.bounds.roughlyEquals(tb, tolerance: 2.0)))
+        }
+        let toChange = plans.filter { !$0.alreadyThere }
+        let unchanged = plans.filter { $0.alreadyThere }
+        func skipJSON() -> JSON {
+            .arr(skipped.map { (w, r) in .obj([("wid", .int(Int(w.wid))), ("app", .str(w.app)), ("reason", .str(r))]) })
+        }
+        if toChange.isEmpty && unchanged.isEmpty {
+            fail("all \(skipped.count) matched window(s) were ineligible to tile", code: ExitCode.refused, extra: [("skipped", skipJSON())])
+        }
+        if dryRun || toChange.isEmpty {
+            let ms = msSince(t0)
+            if jsonMode {
+                emit(.obj([
+                    ("success", .bool(true)),
+                    ("batch", .bool(true)),
+                    ("changed", .bool(!toChange.isEmpty)),
+                    ("dry_run", .bool(dryRun)),
+                    ("preset", .str(preset)),
+                    ("matched", .int(matched.count)),
+                    ("changed_count", .int(toChange.count)),
+                    ("unchanged_count", .int(unchanged.count)),
+                    ("skipped_count", .int(skipped.count)),
+                    ("windows", .arr(toChange.map { .obj([("wid", .int(Int($0.win.wid))), ("app", .str($0.win.app)), ("was_bounds", $0.win.bounds.json), ("target_bounds", $0.targetBounds.json)]) })),
+                    ("skipped", skipJSON()),
+                    ("ms", .int(ms))
+                ]))
+            } else if dryRun {
+                say("[dry-run] Matched \(matched.count) window(s): would tile \(toChange.count) -> \(preset), unchanged \(unchanged.count), skipped \(skipped.count)")
+            } else {
+                say("All \(unchanged.count) matched window(s) are already tiled '\(preset)'")
+            }
+            return
+        }
+        requireAX("tile windows")
+        var tiledJSON: [JSON] = []
+        var unconfirmed: [WindowEntry] = []
+        for p in toChange {
+            guard let axWin = findAXWindow(pid: p.win.pid, wid: p.win.wid, title: p.win.title) else {
+                skipped.append((p.win, "no_ax_handle")); continue
+            }
+            if axBool(axWin, "AXFullScreen") == true { skipped.append((p.win, "fullscreen")); continue }
+            if !axIsSettable(axWin, kAXSizeAttribute) || !axIsSettable(axWin, kAXPositionAttribute) {
+                skipped.append((p.win, "not_resizable")); continue
+            }
+            let pt = CGPoint(x: p.targetBounds.x, y: p.targetBounds.y)
+            let sz = CGSize(width: p.targetBounds.width, height: p.targetBounds.height)
+            _ = setAXPoint(axWin, pt); _ = setAXSize(axWin, sz); _ = setAXPoint(axWin, pt); _ = setAXSize(axWin, sz)
+            if raiseWin {
+                if let app = NSRunningApplication(processIdentifier: p.win.pid) {
+                    if app.isHidden { _ = app.unhide() }
+                    _ = activateApp(app)
+                }
+                _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            }
+            let deadline = Date().addingTimeInterval(timeout)
+            var actual = p.win.bounds
+            var ok = false
+            while true {
+                if let b = currentWindowInfo(wid: p.win.wid).bounds ?? axBounds(axWin) {
+                    actual = b
+                    if b.roughlyEquals(p.targetBounds, tolerance: 20.0) { ok = true; break }
+                }
+                if Date() >= deadline { break }
+                usleep(35_000)
+            }
+            if ok {
+                tiledJSON.append(.obj([("wid", .int(Int(p.win.wid))), ("app", .str(p.win.app)), ("was_bounds", p.win.bounds.json), ("now_bounds", actual.json)]))
+            } else {
+                unconfirmed.append(p.win)
+            }
+        }
+        let ms = msSince(t0)
+        if !unconfirmed.isEmpty {
+            fail("\(unconfirmed.count) window(s) did not confirm tile '\(preset)' within \(String(format: "%.1f", timeout))s",
+                 code: ExitCode.unconfirmed, extra: [("batch", .bool(true)), ("unconfirmed", .arr(unconfirmed.map(\.json))), ("ms", .int(ms))])
+        }
+        if jsonMode {
+            emit(.obj([
+                ("success", .bool(true)),
+                ("batch", .bool(true)),
+                ("changed", .bool(!tiledJSON.isEmpty)),
+                ("dry_run", .bool(false)),
+                ("preset", .str(preset)),
+                ("matched", .int(matched.count)),
+                ("changed_count", .int(tiledJSON.count)),
+                ("unchanged_count", .int(unchanged.count)),
+                ("skipped_count", .int(skipped.count)),
+                ("windows", .arr(tiledJSON)),
+                ("skipped", skipJSON()),
+                ("ms", .int(ms))
+            ]))
+        } else {
+            say("Tiled \(tiledJSON.count) window(s) -> \(preset) (unchanged: \(unchanged.count), skipped: \(skipped.count), \(ms)ms)")
+        }
+        return
+    }
+
+    let (win, displays) = resolveWindow(winQuery!, titleFilter: titleFilter, forceRegex: forceRegex)
     let disp: DisplayInfo
     if let dq = displayQuery {
         disp = resolveDisplay(dq, in: displays)
@@ -2431,6 +3353,7 @@ func cmdTile(_ args: [String]) {
 func cmdWatch(_ args: [String]) {
     helpTopic = "watch"
     var appFilter: String? = nil
+    var forceRegex = false
     var emitInitial = false
 
     var i = 0
@@ -2441,6 +3364,8 @@ func cmdWatch(_ args: [String]) {
             i += 1
             guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
             appFilter = args[i]
+        case "--regex":
+            forceRegex = true
         case "--initial":
             emitInitial = true
         default:
@@ -2453,16 +3378,11 @@ func cmdWatch(_ args: [String]) {
     // Line-buffer stdout for live piping
     setvbuf(stdout, nil, _IOLBF, 0)
 
-    let filterLower = appFilter.map { s in
-        let l = s.lowercased()
-        return l.hasSuffix(".app") ? String(l.dropLast(4)) : l
-    }
+    let appMatcher = appFilter.map { StringMatcher.compile($0, forceRegex: forceRegex, stripAppSuffix: true) }
 
     func matches(_ app: NSRunningApplication) -> Bool {
-        guard let f = filterLower else { return true }
-        let n = (app.localizedName ?? "").lowercased()
-        let b = (app.bundleIdentifier ?? "").lowercased()
-        return n.contains(f) || b.contains(f)
+        guard let m = appMatcher else { return true }
+        return m.matches(app.localizedName ?? "") || (app.bundleIdentifier.map { m.matches($0) } ?? false)
     }
 
     func emitEvent(_ event: String, app: NSRunningApplication) {
@@ -2638,13 +3558,17 @@ Examples:
 """)
     case "raise", "activate":
         print("""
-Usage: \(TOOL_NAME) raise <app|wid> [options]
+Usage: \(TOOL_NAME) raise <app|wid|pattern> [options]
+       \(TOOL_NAME) raise --app <pattern>|--all [options]
 
-Bring an application (by name, bundle ID, PID) or specific window ID to the front
-using NSRunningApplication.activate + AXRaise, and confirm via read-back.
+Bring one or more applications/windows to the front using NSRunningApplication.activate + AXRaise.
+Supports '*', 'all', globs (*, ?), regex (re:<expr>, /<expr>/, --regex), --app, and --all for group operations.
 
 Options:
-  --title <substr>       Narrow app window match by title substring
+  -a, --app <pattern>    Batch: raise all windows matching app/bundle ID
+  --title <pattern>      Narrow window match by title (string, glob, or regex)
+  --all                  Batch: raise all matching targets
+  --regex                Treat patterns as regular expressions
   --no-unminimize        Do not deminiaturize if the matched window is minimized
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview without changing focus
@@ -2655,17 +3579,19 @@ Options:
 Examples:
   \(TOOL_NAME) raise Spotify
   \(TOOL_NAME) raise 12345
-  \(TOOL_NAME) raise Safari --title "GitHub" -j
+  \(TOOL_NAME) raise --app Terminal
+  \(TOOL_NAME) raise Safari --title "*GitHub*" -j
 """)
     case "focus":
         print("""
 Usage: \(TOOL_NAME) focus <window> [options]
 
-Focus a specific window (<wid>, 'front', or app name) via Accessibility (AXMain + AXFocused + AXRaise)
+Focus a specific window (<wid>, 'front', or app/title pattern) via Accessibility (AXMain + AXFocused + AXRaise)
 and verify focus via read-back.
 
 Options:
-  --title <substr>       Narrow window match by title substring
+  --title <pattern>      Narrow window match by title (string, glob, or regex)
+  --regex                Treat window/--title patterns as regular expressions
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview without changing focus
   -j, --json             Single-line JSON output
@@ -2674,18 +3600,23 @@ Options:
 
 Examples:
   \(TOOL_NAME) focus 12345
-  \(TOOL_NAME) focus Firefox --title "Docs"
+  \(TOOL_NAME) focus Firefox --title "*Docs*"
   \(TOOL_NAME) focus "$(spaces-tool windows --app Terminal -j | jq -r '.windows[0].wid')"
 """)
     case "minimize", "min":
         print("""
-Usage: \(TOOL_NAME) minimize <window> [options]
+Usage: \(TOOL_NAME) minimize <window|pattern> [options]
+       \(TOOL_NAME) minimize --app <pattern>|--all [options]
 
-Minimize a window (<wid>, 'front', or app name) via Accessibility and confirm via read-back.
-Refuses (exit 3) fullscreen windows.
+Minimize one or more windows via Accessibility and confirm via read-back.
+Supports '*', 'all', globs (*, ?), regex (re:<expr>, /<expr>/, --regex), --app, and --all for group ops.
+Refuses (exit 3) fullscreen windows in single mode (skips them in batch mode).
 
 Options:
-  --title <substr>       Narrow window match by title substring
+  -a, --app <pattern>    Batch: minimize all windows of matching app(s)
+  --title <pattern>      Narrow window match by title (string, glob, or regex)
+  --all                  Batch: minimize all matching windows
+  --regex                Treat patterns as regular expressions
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview without minimizing
   -j, --json             Single-line JSON output
@@ -2694,17 +3625,23 @@ Options:
 
 Examples:
   \(TOOL_NAME) minimize front
-  \(TOOL_NAME) minimize Safari --title "Mail"
+  \(TOOL_NAME) minimize --app Safari
+  \(TOOL_NAME) minimize "*" --dry-run
 """)
     case "unminimize", "unmin", "restore":
         print("""
-Usage: \(TOOL_NAME) unminimize <window> [options]
+Usage: \(TOOL_NAME) unminimize <window|pattern> [options]
+       \(TOOL_NAME) unminimize --app <pattern>|--all [options]
 
-Restore a minimized window (<wid> or app name) via Accessibility and confirm via read-back.
+Restore one or more minimized windows via Accessibility and confirm via read-back.
+Supports '*', 'all', globs (*, ?), regex (re:<expr>, /<expr>/, --regex), --app, and --all for group ops.
 
 Options:
-  --title <substr>       Narrow window match by title substring
-  --raise                Also raise and activate the window after restoring
+  -a, --app <pattern>    Batch: restore all minimized windows of matching app(s)
+  --title <pattern>      Narrow window match by title (string, glob, or regex)
+  --all                  Batch: restore all matching minimized windows
+  --regex                Treat patterns as regular expressions
+  --raise                Also raise and activate restored window(s)
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview without restoring
   -j, --json             Single-line JSON output
@@ -2713,19 +3650,24 @@ Options:
 
 Examples:
   \(TOOL_NAME) unminimize Safari --raise
-  \(TOOL_NAME) unminimize 12345 -j
+  \(TOOL_NAME) unminimize --app Terminal
+  \(TOOL_NAME) unminimize all
 """)
     case "close":
         print("""
-Usage: \(TOOL_NAME) close <window> [options]
+Usage: \(TOOL_NAME) close <window|pattern> [options]
+       \(TOOL_NAME) close --app <pattern>|--all --force [options]
 
-Close a window cleanly via its Accessibility close button and verify it disappears.
-Exits 4 (unconfirmed) if the app keeps the window open (e.g. unsaved changes prompt).
+Close one or more windows cleanly via their Accessibility close button and verify they disappear.
+Any batch/wildcard/regex/--app/--all close requires --force (exit 3 otherwise).
+Exits 4 (unconfirmed) if a window stays open (e.g. unsaved changes prompt).
 
 Options:
-  --title <substr>       Narrow window match by title substring
-  --all                  Close all open windows of the matched app (requires --force)
-  -f, --force            Allow closing multiple windows with --all
+  -a, --app <pattern>    Batch: close all windows of matching app(s) (requires --force)
+  --title <pattern>      Narrow window match by title (string, glob, or regex)
+  --all                  Batch: close all matching windows (requires --force)
+  --regex                Treat patterns as regular expressions (requires --force)
+  -f, --force            Allow closing multiple/wildcard windows
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview without closing
   -j, --json             Single-line JSON output
@@ -2735,15 +3677,20 @@ Options:
 Examples:
   \(TOOL_NAME) close front
   \(TOOL_NAME) close 12345 -j
-  \(TOOL_NAME) close TextEdit --all --force
+  \(TOOL_NAME) close --app TextEdit --force
 """)
     case "hide":
         print("""
-Usage: \(TOOL_NAME) hide <app> [options]
+Usage: \(TOOL_NAME) hide <app|pattern> [options]
+       \(TOOL_NAME) hide --app <pattern>|--all [options]
 
-Hide a running application (by name, bundle ID, PID, or 'front') and confirm via read-back.
+Hide one or more running applications and confirm via read-back.
+Supports '*', 'all', globs (*, ?), regex (re:<expr>, /<expr>/, --regex), --app, and --all for group ops.
 
 Options:
+  -a, --app <pattern>    Batch: hide all matching applications
+  --all                  Batch: hide all regular GUI applications
+  --regex                Treat patterns as regular expressions
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview without hiding
   -j, --json             Single-line JSON output
@@ -2752,16 +3699,22 @@ Options:
 
 Examples:
   \(TOOL_NAME) hide Slack
-  \(TOOL_NAME) hide front -j
+  \(TOOL_NAME) hide "/Slack|Discord|Messages/"
+  \(TOOL_NAME) hide all
 """)
     case "unhide", "show":
         print("""
-Usage: \(TOOL_NAME) unhide <app> [options]
+Usage: \(TOOL_NAME) unhide <app|pattern> [options]
+       \(TOOL_NAME) unhide --app <pattern>|--all [options]
 
-Unhide a hidden application (by name, bundle ID, or PID) and confirm via read-back.
+Unhide one or more hidden applications and confirm via read-back.
+Supports '*', 'all', globs (*, ?), regex (re:<expr>, /<expr>/, --regex), --app, and --all for group ops.
 
 Options:
-  --raise                Also activate and bring the app to front
+  -a, --app <pattern>    Batch: unhide all matching applications
+  --all                  Batch: unhide all hidden applications
+  --regex                Treat patterns as regular expressions
+  --raise                Also activate and bring app(s) to front
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview without unhiding
   -j, --json             Single-line JSON output
@@ -2770,18 +3723,24 @@ Options:
 
 Examples:
   \(TOOL_NAME) unhide Slack
-  \(TOOL_NAME) unhide Slack --raise -j
+  \(TOOL_NAME) unhide "*"
+  \(TOOL_NAME) unhide all --raise -j
 """)
     case "quit":
         print("""
-Usage: \(TOOL_NAME) quit <app> [options]
+Usage: \(TOOL_NAME) quit <app|pattern> [options]
+       \(TOOL_NAME) quit --app <pattern>|--all --force [options]
 
-Cleanly quit a running application via NSRunningApplication.terminate() and verify process exit.
-Refuses (exit 3) protected system apps (Finder, Dock, etc.), ancestor processes, or --kill without --force.
+Cleanly quit one or more running applications via NSRunningApplication.terminate() and verify exit.
+Refuses (exit 3) protected system apps (Finder, Dock, etc.), ancestor processes, --kill, or any
+batch/wildcard/regex/--app/--all quit without --force.
 
 Options:
+  -a, --app <pattern>    Batch: quit all matching applications (requires --force)
+  --all                  Batch: quit all non-system/non-ancestor apps (requires --force)
+  --regex                Treat patterns as regular expressions (requires --force)
   --kill                 Use forceTerminate() instead of graceful quit (requires --force)
-  -f, --force            Override safety guards (system app, ancestor process, or --kill)
+  -f, --force            Override safety guards (system app, ancestor, batch, or --kill)
   -t, --timeout <sec>    Read-back timeout in seconds (default 5.0)
   -n, --dry-run          Preview without quitting
   -j, --json             Single-line JSON output
@@ -2791,21 +3750,26 @@ Options:
 Examples:
   \(TOOL_NAME) quit TextEdit
   \(TOOL_NAME) quit com.apple.Preview -j
-  \(TOOL_NAME) quit Preview --kill --force
+  \(TOOL_NAME) quit --app "Text*" --force
 """)
     case "resize":
         print("""
-Usage: \(TOOL_NAME) resize <window> <WxH> [options]
+Usage: \(TOOL_NAME) resize <window|pattern> <WxH> [options]
+       \(TOOL_NAME) resize --app <pattern>|--all <WxH> [options]
 
-Resize a window (<wid>, 'front', or app name) via Accessibility and verify bounds via read-back.
+Resize one or more windows via Accessibility and verify bounds via read-back.
 Size accepts points ('1200x800'), display percentages ('80%x80%'), or partial ('1200x', 'x800').
+Supports '*', 'all', globs (*, ?), regex (re:<expr>, /<expr>/, --regex), --app, and --all for group ops.
 
 Options:
-  --title <substr>       Narrow window match by title substring
+  -a, --app <pattern>    Batch: resize all windows of matching app(s)
+  --title <pattern>      Narrow window match by title (string, glob, or regex)
+  --all                  Batch: resize all matching windows
+  --regex                Treat patterns as regular expressions
   --at <X,Y>             Also move window top-left origin to (X, Y)
   --center               Center window on its display after resizing
   -d, --display <target> Reference display for % sizing or --center
-  --raise                Raise window after resizing
+  --raise                Raise window(s) after resizing
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview target bounds without resizing
   -j, --json             Single-line JSON output
@@ -2814,15 +3778,17 @@ Options:
 
 Examples:
   \(TOOL_NAME) resize front 1280x800 --center
-  \(TOOL_NAME) resize Safari 50%x100%
-  \(TOOL_NAME) resize 12345 1024x768 --at 100,80
+  \(TOOL_NAME) resize --app Terminal 1200x800 --center
+  \(TOOL_NAME) resize "*" 80%x80% --center --dry-run
 """)
     case "tile":
         print("""
-Usage: \(TOOL_NAME) tile [window] <preset> [options]
+Usage: \(TOOL_NAME) tile [window|pattern] <preset> [options]
+       \(TOOL_NAME) tile --app <pattern>|--all <preset> [options]
 
-Snap a window (<wid>, 'front', or app name; defaults to 'front') to a layout preset on its display's
+Snap one or more windows (defaults to 'front') to a layout preset on the display's
 visible frame (respecting menu bar and Dock) and verify bounds via read-back.
+Supports '*', 'all', globs (*, ?), regex (re:<expr>, /<expr>/, --regex), --app, and --all for group ops.
 
 Presets:
   Halves:    left, right, top, bottom
@@ -2831,10 +3797,13 @@ Presets:
   Thirds:    left-third, center-third, right-third, left-two-thirds, right-two-thirds
 
 Options:
-  --title <substr>       Narrow window match by title substring
+  -a, --app <pattern>    Batch: tile all windows of matching app(s)
+  --title <pattern>      Narrow window match by title (string, glob, or regex)
+  --all                  Batch: tile all matching windows
+  --regex                Treat patterns as regular expressions
   -d, --display <target> Tile onto a specific display (index, main, name, UUID)
   --gap <points>         Outer and split padding in points (default 0)
-  --raise                Raise window after tiling
+  --raise                Raise window(s) after tiling
   -t, --timeout <sec>    Read-back timeout in seconds (default 3.0)
   -n, --dry-run          Preview target bounds without moving/resizing
   -j, --json             Single-line JSON output
@@ -2843,9 +3812,9 @@ Options:
 
 Examples:
   \(TOOL_NAME) tile left
-  \(TOOL_NAME) tile Safari right --gap 8
-  \(TOOL_NAME) tile 12345 maximize --raise
-  \(TOOL_NAME) tile front top-left -d main
+  \(TOOL_NAME) tile --app Terminal left --gap 8
+  \(TOOL_NAME) tile "*" maximize --dry-run
+  \(TOOL_NAME) tile "/Safari|Firefox/" right
 """)
     case "watch":
         print("""
@@ -2856,7 +3825,8 @@ Zero-CPU live stream of NSWorkspace application focus and lifecycle events
 Stdout is line-buffered; exits 0 on Ctrl-C.
 
 Options:
-  -a, --app <filter>   Only emit events for matching app name or bundle ID
+  -a, --app <pattern>  Filter events by app name/bundle ID (string, glob, or regex)
+  --regex              Treat --app pattern as a regular expression
   --initial            Emit an initial event for the current frontmost app on startup
   -j, --json           Emit line-delimited JSON (NDJSON)
   -v, --verbose        Diagnostics on stderr
@@ -2864,7 +3834,7 @@ Options:
 
 Examples:
   \(TOOL_NAME) watch
-  \(TOOL_NAME) watch -j | jq --unbuffered -r 'select(.event=="app_activated") | .app'
+  \(TOOL_NAME) watch -a "/Zoom|FaceTime/" -j
 """)
     default:
         printGlobalHelp()

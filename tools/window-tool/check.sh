@@ -152,6 +152,33 @@ else
     print "  ⏭  window dry-run checks skipped (no visible windows)"
 fi
 
+# 6b. Wildcard, regex, and group-op contracts (non-destructive)
+assert_json_expr 0 "isinstance(d['apps'], list)" "running -a glob (*)" "$BIN" running -a "*" -j
+assert_json_expr 0 "isinstance(d['apps'], list)" "running -a regex (/.../)" "$BIN" running -a "/Terminal|Finder/" -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "running invalid regex exits 2" "$BIN" running -a "re:[unclosed" -j
+assert_json_expr 0 "isinstance(d['windows'], list)" "list -a glob (*)" "$BIN" list -a "*" -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "list invalid regex exits 2" "$BIN" list --title "re:[unclosed" -j
+assert_json_expr 3 "d['success'] is False and d['code']==3" "Refuse batch close '*' without --force" "$BIN" close "*" --dry-run -j
+assert_json_expr 3 "d['success'] is False and d['code']==3" "Refuse batch close --app without --force" "$BIN" close --app Finder --dry-run -j
+assert_json_expr 3 "d['success'] is False and d['code']==3" "Refuse batch quit '*' without --force" "$BIN" quit "*" --dry-run -j
+assert_json_expr 3 "d['success'] is False and d['code']==3" "Refuse batch quit --app without --force" "$BIN" quit --app "Find*" --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "hide '*' --dry-run (wildcard batch)" "$BIN" hide "*" --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "unhide all --dry-run (all keyword batch)" "$BIN" unhide all --dry-run -j
+if [[ -n "$PICK_WID" ]]; then
+    assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "minimize '*' --dry-run (wildcard batch)" "$BIN" minimize "*" --dry-run -j
+    assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "unminimize all --dry-run (all keyword batch)" "$BIN" unminimize all --dry-run -j
+    assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "tile '*' maximize --dry-run (wildcard batch)" "$BIN" tile "*" maximize --dry-run -j
+    assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "tile --all center --dry-run (--all batch)" "$BIN" tile --all center --dry-run -j
+    assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "resize '*' 900x700 --dry-run (wildcard batch)" "$BIN" resize "*" 900x700 --dry-run -j
+    assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "raise --all --dry-run (--all batch)" "$BIN" raise --all --dry-run -j
+    PICK_APP=$(python3 -c 'import json,sys; ws=json.loads(sys.stdin.read()).get("windows",[]); print(ws[0]["app"] if ws else "")' <<< "$("$BIN" list -j 2>/dev/null)" 2>/dev/null)
+    if [[ -n "$PICK_APP" ]]; then
+        assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "tile --app <app> left --dry-run (app group op)" "$BIN" tile --app "$PICK_APP" left --dry-run -j
+        assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "resize --app <app> 900x700 --dry-run (app group op)" "$BIN" resize --app "$PICK_APP" 900x700 --dry-run -j
+        assert_json_expr 0 "d['success'] is True and d['batch'] is True and d['dry_run'] is True and d['matched']>=1" "minimize --app <app> --dry-run (app group op)" "$BIN" minimize --app "$PICK_APP" --dry-run -j
+    fi
+fi
+
 # 7. watch --initial NDJSON smoke test
 if [[ -n "$FRONT_APP" ]]; then
     WATCH_LINE=$(python3 - "$BIN" <<'PY' 2>/dev/null

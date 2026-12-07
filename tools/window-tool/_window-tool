@@ -135,6 +135,13 @@ _window-tool() {
         '(-n --dry-run)'{-n,--dry-run}'[Preview without making changes]'
     )
 
+    local -a batch_opts
+    batch_opts=(
+        '(-a --app)'{-a,--app}'[Batch: target all windows/apps matching pattern (string, glob, or regex)]:app:_window-tool_apps'
+        '--all[Batch: target all matching windows/apps]'
+        '--regex[Treat patterns as regular expressions]'
+    )
+
     _arguments -C \
         $global_opts \
         '(-V --version)'{-V,--version}'[Show version provenance]' \
@@ -151,12 +158,14 @@ _window-tool() {
                     _arguments $global_opts \
                         '--all[Include accessory/menu-bar and background apps]' \
                         '--hidden[Only hidden applications]' \
-                        '(-a --app)'{-a,--app}'[Filter by app name or bundle ID]:app:_window-tool_apps' && ret=0
+                        '--regex[Treat --app pattern as a regular expression]' \
+                        '(-a --app)'{-a,--app}'[Filter by app name/bundle ID (string, glob, or regex)]:app:_window-tool_apps' && ret=0
                     ;;
                 list|ls|windows)
                     _arguments $global_opts \
-                        '(-a --app)'{-a,--app}'[Filter by app name or bundle ID]:app:_window-tool_apps' \
-                        '--title[Filter by window title substring]:substring:' \
+                        '(-a --app)'{-a,--app}'[Filter by app name/bundle ID (string, glob, or regex)]:app:_window-tool_apps' \
+                        '--title[Filter by window title (string, glob, or regex)]:pattern:' \
+                        '--regex[Treat --app and --title patterns as regular expressions]' \
                         '(-d --display)'{-d,--display}'[Filter by display]:display:_window-tool_displays' \
                         '--onscreen[Only currently onscreen windows]' \
                         '--minimized[Only minimized windows (requires Accessibility)]' \
@@ -166,71 +175,72 @@ _window-tool() {
                     _arguments $global_opts && ret=0
                     ;;
                 raise|activate)
-                    _arguments $global_opts $tx_opts \
-                        '--title[Narrow window match by title substring]:substring:' \
+                    _arguments $global_opts $tx_opts $batch_opts \
+                        '--title[Narrow window match by title (string, glob, or regex)]:pattern:' \
                         '--no-unminimize[Do not restore if target window is minimized]' \
                         '1:target:_window-tool_targets' && ret=0
                     ;;
                 focus)
                     _arguments $global_opts $tx_opts \
-                        '--title[Narrow window match by title substring]:substring:' \
+                        '--title[Narrow window match by title (string, glob, or regex)]:pattern:' \
+                        '--regex[Treat patterns as regular expressions]' \
                         '1:window:_window-tool_targets' && ret=0
                     ;;
                 minimize|min)
-                    _arguments $global_opts $tx_opts \
-                        '--title[Narrow window match by title substring]:substring:' \
+                    _arguments $global_opts $tx_opts $batch_opts \
+                        '--title[Narrow window match by title (string, glob, or regex)]:pattern:' \
                         '1:window:_window-tool_targets' && ret=0
                     ;;
                 unminimize|unmin|restore)
-                    _arguments $global_opts $tx_opts \
-                        '--title[Narrow window match by title substring]:substring:' \
-                        '--raise[Raise and activate window after restoring]' \
+                    _arguments $global_opts $tx_opts $batch_opts \
+                        '--title[Narrow window match by title (string, glob, or regex)]:pattern:' \
+                        '--raise[Raise and activate window(s) after restoring]' \
                         '1:window:_window-tool_targets' && ret=0
                     ;;
                 close)
-                    _arguments $global_opts $tx_opts \
-                        '--title[Narrow window match by title substring]:substring:' \
-                        '--all[Close all open windows of matched app (requires --force)]' \
-                        '(-f --force)'{-f,--force}'[Override safety guard for --all]' \
+                    _arguments $global_opts $tx_opts $batch_opts \
+                        '--title[Narrow window match by title (string, glob, or regex)]:pattern:' \
+                        '(-f --force)'{-f,--force}'[Override safety guard for batch/wildcard close]' \
                         '1:window:_window-tool_targets' && ret=0
                     ;;
                 hide)
-                    _arguments $global_opts $tx_opts \
+                    _arguments $global_opts $tx_opts $batch_opts \
                         '1:app:_window-tool_apps' && ret=0
                     ;;
                 unhide|show)
-                    _arguments $global_opts $tx_opts \
-                        '--raise[Activate app after unhiding]' \
+                    _arguments $global_opts $tx_opts $batch_opts \
+                        '--raise[Activate app(s) after unhiding]' \
                         '1:app:_window-tool_apps' && ret=0
                     ;;
                 quit)
-                    _arguments $global_opts $tx_opts \
+                    _arguments $global_opts $tx_opts $batch_opts \
                         '--kill[Force-terminate instead of graceful quit (requires --force)]' \
                         '(-f --force)'{-f,--force}'[Override safety guards]' \
                         '1:app:_window-tool_apps' && ret=0
                     ;;
                 resize)
-                    _arguments $global_opts $tx_opts \
-                        '--title[Narrow window match by title substring]:substring:' \
+                    _arguments $global_opts $tx_opts $batch_opts \
+                        '--title[Narrow window match by title (string, glob, or regex)]:pattern:' \
                         '--at[Also move top-left origin to X,Y]:point:' \
                         '--center[Center window on display after resizing]' \
                         '(-d --display)'{-d,--display}'[Reference display for % sizing or --center]:display:_window-tool_displays' \
-                        '--raise[Raise window after resizing]' \
+                        '--raise[Raise window(s) after resizing]' \
                         '1:window:_window-tool_targets' \
                         '2:size:(1280x800 1440x900 1024x768 80%x80% 50%x100%)' && ret=0
                     ;;
                 tile)
-                    _arguments $global_opts $tx_opts \
-                        '--title[Narrow window match by title substring]:substring:' \
+                    _arguments $global_opts $tx_opts $batch_opts \
+                        '--title[Narrow window match by title (string, glob, or regex)]:pattern:' \
                         '(-d --display)'{-d,--display}'[Display to tile onto]:display:_window-tool_displays' \
                         '--gap[Outer and split padding in points]:points:(0 4 8 12 16)' \
-                        '--raise[Raise window after tiling]' \
+                        '--raise[Raise window(s) after tiling]' \
                         '1:window or preset:_window-tool_targets' \
                         '2:preset:_window-tool_presets' && ret=0
                     ;;
                 watch)
                     _arguments $global_opts \
-                        '(-a --app)'{-a,--app}'[Filter events by app name or bundle ID]:app:_window-tool_apps' \
+                        '(-a --app)'{-a,--app}'[Filter events by app name/bundle ID (string, glob, or regex)]:app:_window-tool_apps' \
+                        '--regex[Treat --app pattern as a regular expression]' \
                         '--initial[Emit initial event for current frontmost app on startup]' && ret=0
                     ;;
                 help)

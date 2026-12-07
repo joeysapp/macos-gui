@@ -37,6 +37,15 @@ Owns per-window and per-application focus, visibility, lifecycle, and geometry â
 | `-V, --version` | Print tool version + suite commit/UTC build provenance (`-V -j` for JSON) |
 | `-h, --help` | Contextual help (e.g. `window-tool tile --help`) |
 
+## Pattern Matching & Group Operations
+
+Shared across `window-tool` and `spaces-tool`:
+- **All-target selectors**: `"*"` (quote in zsh), `all`, or `--all` operate on all matching windows/apps.
+- **Wildcards / globs**: `*` and `?` match case-insensitively (`"Term*"`, `"*Chrome*"`, `"Space ?"`).
+- **Regex**: `re:<expr>`, `/<expr>/` (case-insensitive), or `--regex` (invalid regex exits `2`).
+- **App group ops (`-a, --app <pattern>`)**: Targets **all** windows/apps matching the pattern (e.g. `window-tool minimize --app Safari`, `window-tool tile --app Terminal left`, `window-tool resize --app "Term*" 1200x800`, `window-tool hide --app "/Slack|Discord/"`).
+- **Safety guards**: Any batch/wildcard/regex `close` or `quit` refuses with exit `3` unless `--force` is passed (and batch `quit` still skips protected system apps and ancestor processes).
+
 ## Subcommand Options
 
 - **`running`**: `--all` (include accessory/menu-bar apps), `--hidden`, `-a, --app <filter>`
@@ -107,8 +116,13 @@ window-tool focus "$WID" && screenshot-tool -w "$WID" -o ~/Desktop/spotify.png -
 window-tool watch -j | jq -r --unbuffered 'select(.event=="app_launched" and (.app=="zoom.us" or .app=="FaceTime")) | .app' | \
   while read -r _; do spotify-tool pause -q; done
 
-# 5. Hide distracting apps when entering deep work, restore later
-for app in Slack Messages Mail; do window-tool hide "$app" -q 2>/dev/null; done
+# 5. Hide distracting apps in one group command, then restore all later
+window-tool hide "/Slack|Messages|Mail/"
+window-tool unhide all
+
+# 6. Tile all Terminal windows left or resize all Safari windows together
+window-tool tile --app Terminal left --gap 8
+window-tool resize --app "Safari*" 1280x800 --center
 ```
 
 ## Permissions & Safety
