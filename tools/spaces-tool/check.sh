@@ -94,6 +94,21 @@ assert_json_expr 2 "d['success'] is False and d['code']==2" "JSON error on open 
 assert_json_expr 2 "d['success'] is False and d['code']==2" "JSON error on bad --position" "$BIN" move focused 0 --position invalid -j
 assert_json_expr 2 "d['success'] is False and d['code']==2" "JSON error on bad --timeout" "$BIN" switch 1 --timeout -5 -j
 assert_json_expr 2 "d['success'] is False and d['code']==2" "JSON error on bad --env" "$BIN" open Safari --env NOEQUALS -j
+# move --space usage (every move --space here also carries --dry-run: nothing can move even if parsing broke)
+assert_json_expr 2 "d['success'] is False and d['code']==2" "move --space without a value" "$BIN" move focused --dry-run -j --space
+assert_json_expr 2 "d['success'] is False and d['code']==2" "move --space with a <display> too" "$BIN" move focused 0 --space 2 --dry-run -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "move --space with --position" "$BIN" move focused --space 2 --position center --dry-run -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "move --space with --raise" "$BIN" move focused --space 2 --raise --dry-run -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "move --follow without --space" "$BIN" move focused --follow --dry-run -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "move --space without a <window>" "$BIN" move --space 2 --dry-run -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "move --space with bad --timeout" "$BIN" move focused --space 2 --timeout 0 --dry-run -j
+if "$BIN" help move 2>/dev/null | grep -q -- '--space <space>'; then
+    print "  ✅ help move documents --space"
+    PASSED=$(( PASSED + 1 ))
+else
+    print "  ❌ help move does not document --space"
+    FAILED=$(( FAILED + 1 ))
+fi
 
 # 3. Live read-only SkyLight queries
 assert_exit 0 "list (human)" "$BIN" list
@@ -108,6 +123,7 @@ assert_json_expr 0 "all(w['onscreen'] for w in d['windows'])" "windows --onscree
 assert_json_expr 1 "d['success'] is False and d['code']==1" "Nonexistent display error" "$BIN" list -d "NO_SUCH_DISPLAY_XYZ" -j
 assert_json_expr 1 "d['success'] is False and d['code']==1" "Out-of-range space error" "$BIN" switch 9999 -j
 assert_json_expr 1 "d['success'] is False and d['code']==1" "Nonexistent window error" "$BIN" move "NO_SUCH_APP_XYZ" 0 -j
+assert_json_expr 1 "d['success'] is False and d['code']==1" "Nonexistent window error (move --space)" "$BIN" move "NO_SUCH_APP_XYZ" --space 1 --dry-run -j
 assert_json_expr 1 "d['success'] is False and d['code']==1" "switch back with empty state" "$BIN" switch back -j
 
 # 5. Dry-run & no-op transactions (non-destructive)
@@ -115,7 +131,83 @@ assert_json_expr 0 "d['success'] is True and d['changed'] is False" "switch curr
 assert_json_expr 0 "d['success'] is True and d['dry_run'] is True" "switch 1 --dry-run -j" "$BIN" switch 1 --dry-run -j
 assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target']=='Safari'" "open Safari --space 1 --dry-run -j" "$BIN" open Safari --space 1 --dry-run -j
 
-# 6. jq compatibility check (if jq is installed)
+# move --space dry runs on a real window: onscreen, on exactly one Space (a window on every Space is refused).
+PICK=$(python3 - "$("$BIN" windows -j 2>/dev/null)" "$("$BIN" list --no-windows -j 2>/dev/null)" <<'PY' 2>/dev/null
+import json, sys, collections
+wins = json.loads(sys.argv[1])["windows"]
+disps = json.loads(sys.argv[2])["displays"]
+seen = collections.Counter(w["wid"] for w in wins)
+for w in wins:
+    d = next((d for d in disps if d["uuid"] == w["display_uuid"]), None)
+    if not w["onscreen"] or seen[w["wid"]] != 1 or d is None:
+        continue
+    others = [s["display_index"] for s in d["spaces"] if s["type"] == "desktop" and s["display_index"] != w["space_display_index"]]
+    print(w["wid"], others[0] if others else 0)
+    break
+PY
+)
+PICK_WID=${PICK%% *}
+PICK_OTHER=${PICK##* }
+if [[ -n "$PICK" ]]; then
+    assert_json_expr 0 "d['success'] is True and d['changed'] is False and d['method']=='noop' and d['dry_run'] is True" \
+        "move <wid> --space current --dry-run is a no-op" "$BIN" move "$PICK_WID" --space current --dry-run -j
+    if [[ "$PICK_OTHER" != 0 ]]; then
+        assert_json_expr 0 "d['success'] is True and d['changed'] is True and d['dry_run'] is True and d['method']=='bridged' and d['now_space']['display_index']==$PICK_OTHER and d['space_ids']==[d['was_space']['id']]" \
+            "move <wid> --space $PICK_OTHER --dry-run (bridged move available)" "$BIN" move "$PICK_WID" --space "$PICK_OTHER" --dry-run -j
+        assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['follow'] is True" \
+            "move <wid> --space $PICK_OTHER --follow --dry-run" "$BIN" move "$PICK_WID" --space "$PICK_OTHER" --follow --dry-run -j
+    fi
+    assert_json_expr 1 "d['success'] is False and d['code']==1" "move --space out of range" "$BIN" move "$PICK_WID" --space 999 --dry-run -j
+    assert_json_expr 1 "d['success'] is False and d['code']==1" "move --space unknown Space id" "$BIN" move "$PICK_WID" --space id:999999999 --dry-run -j
+else
+    print "  ⏭  move --space dry runs skipped (no onscreen window on a single Space)"
+fi
+
+# 6. controls.json: schema (value kinds incl. number, value-taking do, one-line fragile), and move-to-space's
+#    own arguments parse (run as a dry run with a Space number filled in).
+if python3 - "$HERE/controls.json" <<'PY'
+import json, re, sys
+m = json.load(open(sys.argv[1]))
+assert m.get("tool") == "spaces-tool", "tool must be spaces-tool"
+kinds = re.compile(r"^(on-off|percent|number|path|text|enum:[a-z0-9|_-]+)$")
+names = set()
+for c in m["controls"]:
+    n = c["name"]
+    assert re.match(r"^[a-z0-9-]+$", n) and n not in names, f"bad or duplicate name {n}"
+    names.add(n)
+    assert isinstance(c.get("says"), str) and c["says"].strip(), f"{n}: says"
+    assert ("do" in c) != ("get" in c), f"{n}: one of do or get"
+    args = c.get("do") or c.get("set") or []
+    assert "-j" in (c.get("do") or c.get("get")), f"{n}: -j"
+    if any("{value}" in a for a in args):
+        assert kinds.match(c.get("value", "")), f"{n}: value kind {c.get('value')}"
+        assert isinstance(c.get("values"), str) and c["values"].strip(), f"{n}: values"
+    if "fragile" in c:
+        assert isinstance(c["fragile"], str) and c["fragile"].strip() and "\n" not in c["fragile"], f"{n}: fragile is one line"
+mts = next(c for c in m["controls"] if c["name"] == "move-to-space")
+assert mts["value"] == "number" and mts["do"][:2] == ["move", "front"] and "{value}" in mts["do"] and mts.get("fragile")
+PY
+then
+    print "  ✅ controls.json schema (number kind, value-taking do, fragile)"
+    PASSED=$(( PASSED + 1 ))
+else
+    print "  ❌ controls.json schema check failed"
+    FAILED=$(( FAILED + 1 ))
+fi
+MTS_ARGS=("${(@f)$(python3 -c 'import json,sys; c=[c for c in json.load(open(sys.argv[1]))["controls"] if c["name"]=="move-to-space"][0]; print("\n".join(a.replace("{value}", "1") for a in c["do"]))' "$HERE/controls.json")}")
+MTS_CODE=0
+MTS_OUT="$("$BIN" "${MTS_ARGS[@]}" --dry-run 2>/dev/null)" || MTS_CODE=$?
+# 0 is the dry run; 1 or 3 with a JSON error (no front window, a fullscreen one) still answers the contract.
+# 2 would mean the manifest's own arguments don't parse.
+if [[ $MTS_CODE -ne 2 ]] && python3 -c "import json,sys; d=json.loads(sys.stdin.read()); assert d['success'] is (d.get('code') is None) and (d['success'] is False or d['dry_run'] is True)" <<< "$MTS_OUT" 2>/dev/null; then
+    print "  ✅ move-to-space arguments parse (dry run, exit $MTS_CODE)"
+    PASSED=$(( PASSED + 1 ))
+else
+    print "  ❌ move-to-space arguments (exit $MTS_CODE): ${MTS_OUT[1,180]}"
+    FAILED=$(( FAILED + 1 ))
+fi
+
+# 7. jq compatibility check (if jq is installed)
 if (( $+commands[jq] )); then
     if "$BIN" list -j | jq -e '.displays[0].spaces | length >= 1' >/dev/null 2>&1; then
         print "  ✅ jq pipeline compatibility (list -j | jq)"

@@ -4,15 +4,18 @@
 // -j/--json output is a strict machine-readable contract (single-line JSON, NDJSON for watch).
 // Every mutating verb (switch, move, open) performs a read-back transaction: reads state first,
 // acts only when needed, reads back from WindowServer/CoreGraphics, and exits 4 if unconfirmed.
+// `move --space` moves a window between the Spaces of its display through SkyLight's bridged
+// window-management operation (SIP stays on) and reads the window's Space back from SkyLight.
 
 import Foundation
 import CoreGraphics
 import AppKit
 import ApplicationServices
 import MachO
+import ObjectiveC
 
 let TOOL_NAME = "spaces-tool"
-let TOOL_VERSION = "0.1.1"
+let TOOL_VERSION = "0.2.0"
 let SUITE_NAME = "macos-gui"
 
 struct BuildMeta {
@@ -253,6 +256,113 @@ final class SkyLight {
         guard err == 0 else { return nil }
         return (keyCode: CGKeyCode(vk), modifiers: UInt64(mod), enabled: isEn(Int32(id)))
     }
+
+    // MARK: Window -> Space (SIP-safe)
+    //
+    // SLSMoveWindowsToManagedSpace is gated under SIP, and yabai's macOS 14.5 compat-ID workaround
+    // is dead on macOS 26.3 (SLSSetWindowListWorkspace answers kCGErrorNotImplemented; measured).
+    // SkyLight's bridged window-management operations still move any window with SIP on:
+    // SLSBridgedMoveWindowsToManagedSpaceOperation, handed to SLSPerformAsynchronousBridged-
+    // WindowManagementOperation, a C++ function SkyLight doesn't export (yabai 7.1.25 does the same).
+
+    static let bridgedMoveClass = "SLSBridgedMoveWindowsToManagedSpaceOperation"
+    static let bridgedPerformSymbol =
+        "__ZL54SLSPerformAsynchronousBridgedWindowManagementOperationP47SLSAsynchronousBridgedWindowManagementOperation"
+
+    typealias BridgedPerformFn = @convention(c) (UnsafeMutableRawPointer) -> Int64
+
+    /// The bridged perform function, found in SkyLight's symbol table on first use (about 10 ms).
+    lazy var bridgedPerformFn: BridgedPerformFn? = {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let sym = machoSymbol(image: "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight",
+                              named: SkyLight.bridgedPerformSymbol)
+        vlog(String(format: "symbol table lookup for the bridged perform function: %@ in %.1f ms",
+                    sym == nil ? "not found" : "found", Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0))
+        return sym.map { unsafeBitCast($0, to: BridgedPerformFn.self) }
+    }()
+
+    /// Why this macOS can't move a window to another Space, or nil when it can.
+    var bridgedMoveMissing: String? {
+        guard let cls = NSClassFromString(SkyLight.bridgedMoveClass),
+              class_getInstanceMethod(cls, NSSelectorFromString("initWithWindows:spaceID:")) != nil else {
+            return "SkyLight on this macOS has no \(SkyLight.bridgedMoveClass) (macOS 26.3 has it)"
+        }
+        guard bridgedPerformFn != nil else {
+            return "SkyLight has no SLSPerformAsynchronousBridgedWindowManagementOperation"
+        }
+        return nil
+    }
+
+    /// Hands WindowServer one bridged move of `wids` to `spaceID`; false if the operation couldn't be
+    /// built. Nothing answers whether it moved: the caller reads the window's Space back.
+    func performBridgedMove(windows wids: [UInt32], toSpace spaceID: UInt64) -> Bool {
+        guard bridgedMoveMissing == nil, let perform = bridgedPerformFn,
+              let cls = NSClassFromString(SkyLight.bridgedMoveClass), let meta = object_getClass(cls) else { return false }
+        typealias AllocFn = @convention(c) (UnsafeRawPointer, Selector) -> UnsafeMutableRawPointer?
+        typealias InitFn = @convention(c) (UnsafeMutableRawPointer, Selector, UnsafeRawPointer, UInt64) -> UnsafeMutableRawPointer?
+        let allocSel = NSSelectorFromString("alloc")
+        let initSel = NSSelectorFromString("initWithWindows:spaceID:")
+        guard let allocIMP = class_getMethodImplementation(meta, allocSel),
+              let initIMP = class_getMethodImplementation(cls, initSel) else { return false }
+        let alloc = unsafeBitCast(allocIMP, to: AllocFn.self)
+        let initOp = unsafeBitCast(initIMP, to: InitFn.self)
+
+        // An array of 32-bit CFNumbers, as WindowServer's own callers build it.
+        let numbers: [CFNumber] = wids.map { wid in
+            var v = Int32(bitPattern: wid)
+            return CFNumberCreate(nil, .sInt32Type, &v)
+        }
+        let list = numbers as CFArray
+        let clsPtr = UnsafeRawPointer(Unmanaged.passUnretained(cls as AnyObject).toOpaque())
+        guard let raw = alloc(clsPtr, allocSel) else { return false }
+        let op: UnsafeMutableRawPointer? = withExtendedLifetime(list) {
+            initOp(raw, initSel, UnsafeRawPointer(Unmanaged.passUnretained(list).toOpaque()), spaceID)
+        }
+        guard let operation = op else { return false }
+        _ = perform(operation)
+        Unmanaged<AnyObject>.fromOpaque(operation).release()
+        return true
+    }
+}
+
+/// The address of `named` in the loaded image `image`, read from its LC_SYMTAB: unlike dlsym, this
+/// finds symbols the image doesn't export (yabai's macho_find_symbol, in Swift).
+func machoSymbol(image: String, named target: String) -> UnsafeMutableRawPointer? {
+    for i in 0..<_dyld_image_count() {
+        guard let name = _dyld_get_image_name(i), String(cString: name) == image,
+              let hdrPtr = _dyld_get_image_header(i) else { continue }
+        let slide = _dyld_get_image_vmaddr_slide(i)
+        let hdr = UnsafeRawPointer(hdrPtr)
+        let mh = hdr.loadUnaligned(as: mach_header_64.self)
+        guard mh.magic == MH_MAGIC_64 else { return nil }
+        var offset = MemoryLayout<mach_header_64>.size
+        var linkedit: segment_command_64? = nil
+        var symtab: symtab_command? = nil
+        for _ in 0..<mh.ncmds {
+            let cmd = hdr.loadUnaligned(fromByteOffset: offset, as: load_command.self)
+            if cmd.cmd == UInt32(LC_SEGMENT_64) {
+                let seg = hdr.loadUnaligned(fromByteOffset: offset, as: segment_command_64.self)
+                let segName = withUnsafeBytes(of: seg.segname) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
+                if segName == SEG_LINKEDIT { linkedit = seg }
+            } else if cmd.cmd == UInt32(LC_SYMTAB) {
+                symtab = hdr.loadUnaligned(fromByteOffset: offset, as: symtab_command.self)
+            }
+            offset += Int(cmd.cmdsize)
+        }
+        guard let le = linkedit, let st = symtab else { return nil }
+        let base = Int(le.vmaddr) - Int(le.fileoff) + slide
+        guard let strings = UnsafeRawPointer(bitPattern: base + Int(st.stroff)),
+              let symbols = UnsafeRawPointer(bitPattern: base + Int(st.symoff)) else { return nil }
+        for j in 0..<Int(st.nsyms) {
+            let nl = symbols.loadUnaligned(fromByteOffset: j * MemoryLayout<nlist_64>.size, as: nlist_64.self)
+            let symName = strings.advanced(by: Int(nl.n_un.n_strx)).assumingMemoryBound(to: CChar.self)
+            if strcmp(symName, target) == 0 {
+                return UnsafeMutableRawPointer(bitPattern: Int(nl.n_value) + slide)
+            }
+        }
+        return nil
+    }
+    return nil
 }
 
 // MARK: - Data Models
@@ -1005,8 +1115,11 @@ struct SwitchResult {
     let ms: Int
 }
 
+/// `context` prefixes an unconfirmed switch's error and adds its fields (a move that went through
+/// before its --follow switch says so).
 func performSwitch(to targetSpace: SpaceEntry, on targetDisplay: DisplayEntry,
-                   timeout: Double, dryRun: Bool) -> SwitchResult {
+                   timeout: Double, dryRun: Bool,
+                   context: (message: String, fields: [(String, JSON)]) = ("", [])) -> SwitchResult {
     let t0 = DispatchTime.now().uptimeNanoseconds
     let currentSpace = targetDisplay.spaces.first(where: { $0.isActive }) ?? targetDisplay.spaces[0]
 
@@ -1112,9 +1225,9 @@ func performSwitch(to targetSpace: SpaceEntry, on targetDisplay: DisplayEntry,
     let ms = Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
 
     if !finalCheck.confirmed {
-        fail("space switch to \(targetSpace.globalIndex) (id:\(targetSpace.id)) was not confirmed within \(String(format: "%.1f", timeout))s (current space id: \(finalCheck.currentID)). Ensure Mission Control shortcuts (Ctrl+Left/Right) and Accessibility access are enabled.",
+        fail(context.message + "space switch to \(targetSpace.globalIndex) (id:\(targetSpace.id)) was not confirmed within \(String(format: "%.1f", timeout))s (current space id: \(finalCheck.currentID)). Ensure Mission Control shortcuts (Ctrl+Left/Right) and Accessibility access are enabled.",
              code: ExitCode.unconfirmed,
-             extra: [
+             extra: context.fields + [
                 ("expected_space_id", .uint64(targetSpace.id)),
                 ("actual_space_id", .uint64(finalCheck.currentID)),
                 ("ms", .int(ms))
@@ -1485,6 +1598,8 @@ func cmdMove(_ args: [String]) {
     var raiseWindow = false
     var timeout = 3.0
     var dryRun = false
+    var spaceQuery: String? = nil
+    var follow = false
     var positional: [String] = []
 
     var i = 0
@@ -1495,6 +1610,14 @@ func cmdMove(_ args: [String]) {
             i += 1
             guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
             titleFilter = args[i]
+        case "-s", "--space":
+            i += 1
+            guard i < args.count, !args[i].trimmingCharacters(in: .whitespaces).isEmpty else {
+                fail("--space requires a Space: its number on the window's display, next, prev, current, id:<n>, or a UUID", code: ExitCode.usage)
+            }
+            spaceQuery = args[i]
+        case "--follow":
+            follow = true
         case "-p", "--position":
             i += 1
             guard i < args.count else { fail("--position requires fit|center|keep|maximize", code: ExitCode.usage) }
@@ -1520,8 +1643,21 @@ func cmdMove(_ args: [String]) {
         i += 1
     }
 
+    if let sq = spaceQuery {
+        guard !positional.isEmpty else { fail("move requires a <window>", code: ExitCode.usage) }
+        guard positional.count == 1 else {
+            fail("move --space takes a <window> and no <display>: it moves the window between the Spaces of its own display (run 'move <window> <display>' first to change display)", code: ExitCode.usage)
+        }
+        if positionMode != nil { fail("--position places a window on another display; it doesn't apply with --space", code: ExitCode.usage) }
+        if raiseWindow { fail("--raise applies to moves between displays; with --space use --follow", code: ExitCode.usage) }
+        cmdMoveToSpace(windowQuery: positional[0], titleFilter: titleFilter, spaceQuery: sq, follow: follow,
+                       timeout: timeout, dryRun: dryRun)
+        return
+    }
+    if follow { fail("--follow needs --space", code: ExitCode.usage) }
+
     guard positional.count == 2 else {
-        fail("move requires <window> and <display>", code: ExitCode.usage)
+        fail("move requires <window> and <display>, or <window> --space <space>", code: ExitCode.usage)
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
@@ -1678,6 +1814,188 @@ func cmdMove(_ args: [String]) {
     } else {
         say("Moved [\(win.wid)] \(win.app) from Display [\(srcDisp.index)] \(srcDisp.name) -> Display [\(confirmedDisp.index)] \(confirmedDisp.name) (\(ms)ms)")
     }
+}
+
+// MARK: - Move a Window to another Space (SIP-safe)
+
+/// The Space `query` names on `disp`, for a window now on `home`. A plain number is the Space's place
+/// on the display (1 is the leftmost), never a raw Space ID; next and prev step from the window's Space.
+func resolveTargetSpace(_ query: String, from home: SpaceEntry, on disp: DisplayEntry, in snap: Snapshot) -> SpaceEntry {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let spaces = disp.spaces
+    let homePos = spaces.firstIndex(where: { $0.id == home.id }) ?? 0
+    switch q.lowercased() {
+    case "next", "right":
+        guard homePos + 1 < spaces.count else {
+            fail("the window is already on the last Space (\(home.displayLocalIndex)) of '\(disp.name)'", code: ExitCode.refused)
+        }
+        return spaces[homePos + 1]
+    case "prev", "previous", "left":
+        guard homePos > 0 else {
+            fail("the window is already on the first Space of '\(disp.name)'", code: ExitCode.refused)
+        }
+        return spaces[homePos - 1]
+    default:
+        break
+    }
+    if let n = Int(q) {
+        guard n >= 1 && n <= spaces.count else {
+            fail("Space \(q) is out of range for '\(disp.name)' (1..\(spaces.count))", code: ExitCode.failed)
+        }
+        return spaces[n - 1]
+    }
+    // current, first, last-space, back, id:<n>, UUID prefix
+    let (d, sp) = resolveSpace(q, displayFilter: disp, in: snap)
+    guard d.uuid == disp.uuid else {
+        fail("Space '\(query)' is on display '\(d.name)', not on the window's display '\(disp.name)'", code: ExitCode.usage)
+    }
+    return sp
+}
+
+func windowIsOnscreen(_ wid: UInt32) -> Bool? {
+    let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]] ?? []
+    guard let info = list.first else { return nil }
+    return (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+}
+
+func cmdMoveToSpace(windowQuery: String, titleFilter: String?, spaceQuery: String, follow: Bool,
+                    timeout: Double, dryRun: Bool) {
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    func msSince(_ t: UInt64) -> Int { Int((DispatchTime.now().uptimeNanoseconds - t) / 1_000_000) }
+
+    let sl = SkyLight.shared
+    let snap = takeSnapshot()
+    let win = resolveWindow(windowQuery, titleFilter: titleFilter, in: snap)
+    guard let disp = snap.displays.first(where: { $0.uuid == win.displayUUID }) else {
+        fail("window [\(win.wid)] \(win.app) is on no online display", code: ExitCode.failed)
+    }
+    let label = "[\(win.wid)] \(win.app)" + (win.title.isEmpty ? "" : " — \(win.title)")
+
+    // The window's Space as SkyLight has it (the listing shows a window that is on every Space under each).
+    let homeIDs = sl.spaceIDs(forWindow: win.wid)
+    if homeIDs.count > 1 {
+        fail("window \(label) is on every Space (Options > Assign To > All Desktops): there is no other Space to move it to", code: ExitCode.refused)
+    }
+    guard let homeID = homeIDs.first, let home = disp.spaces.first(where: { $0.id == homeID }) else {
+        fail("window \(label) is on no Space of '\(disp.name)' (minimized, hidden, or mid-transition)", code: ExitCode.failed)
+    }
+    if home.type != "desktop" {
+        fail("window \(label) is fullscreen: it has a Space of its own", code: ExitCode.refused)
+    }
+    let target = resolveTargetSpace(spaceQuery, from: home, on: disp, in: snap)
+    if target.type != "desktop" {
+        fail("Space \(target.displayLocalIndex) on '\(disp.name)' belongs to a fullscreen app; windows move only between desktops", code: ExitCode.refused)
+    }
+    let visibleBefore = disp.spaces.first(where: { $0.isActive }) ?? home
+    let changed = target.id != home.id
+    let switching = follow && target.id != visibleBefore.id
+
+    // The one method: the bridged operation (no Space switch, no synthetic input). Reported so a
+    // caller can tell it from a later fallback, and "noop" when the window is already there.
+    if changed, let why = sl.bridgedMoveMissing {
+        fail("can't move windows between Spaces with SIP on: \(why)", code: ExitCode.failed)
+    }
+    let chosen = changed ? "bridged" : "noop"
+    vlog("window \(label): Space \(home.displayLocalIndex) (id:\(home.id)) -> Space \(target.displayLocalIndex) (id:\(target.id)) on '\(disp.name)', method \(chosen), visible Space \(visibleBefore.displayLocalIndex)")
+
+    func report(dry: Bool, readIDs: [UInt64], visible: SpaceEntry, timings: [(String, JSON)]) {
+        let ms = msSince(t0)
+        if jsonMode {
+            var fields: [(String, JSON)] = [
+                ("success", .bool(true)),
+                ("changed", .bool(changed)),
+                ("dry_run", .bool(dry)),
+                ("method", .str(chosen)),
+                ("window", win.json),
+                ("display", disp.stubJSON),
+                ("was_space", home.stubJSON),
+                ("now_space", target.stubJSON),
+                ("space_ids", .arr(readIDs.map { .uint64($0) })),
+                ("follow", .bool(follow)),
+                ("visible_space", visible.stubJSON)
+            ]
+            if !dry {
+                fields.append(("onscreen", windowIsOnscreen(win.wid).map { .bool($0) } ?? .null))
+                fields.append(("timings", .obj(timings)))
+            }
+            fields.append(("ms", .int(ms)))
+            emit(.obj(fields))
+            return
+        }
+        let on = "on Display [\(disp.index)] \(disp.name)"
+        let then = switching ? ", then switch to it" : ""
+        if dry {
+            say(changed
+                ? "[dry-run] Would move \(label): Space \(home.displayLocalIndex) -> Space \(target.displayLocalIndex) \(on) (\(chosen))\(then)"
+                : "[dry-run] \(label) is already on Space \(target.displayLocalIndex) \(on)\(switching ? "; would switch to it" : "")")
+        } else if changed {
+            say("Moved \(label): Space \(home.displayLocalIndex) -> Space \(target.displayLocalIndex) \(on) (\(chosen), \(ms)ms)"
+                + (switching ? "; now showing Space \(visible.displayLocalIndex)" : ""))
+        } else {
+            say("\(label) is already on Space \(target.displayLocalIndex) \(on)" + (switching ? "; now showing it" : ""))
+        }
+    }
+
+    if dryRun {
+        report(dry: true, readIDs: homeIDs, visible: visibleBefore, timings: [])
+        return
+    }
+
+    // --follow switches with the Dock's hotkeys: refuse before moving anything if they can't be sent.
+    if switching && !AXIsProcessTrusted() && !CGPreflightPostEventAccess() {
+        fail("--follow switches Spaces with the Dock's hotkeys, which needs Accessibility permission for the app running \(TOOL_NAME) (System Settings > Privacy & Security > Accessibility); nothing was moved", code: ExitCode.failed)
+    }
+
+    var readIDs = homeIDs
+    var callMs = 0
+    var confirmMs = 0
+    if changed {
+        let tCall = DispatchTime.now().uptimeNanoseconds
+        guard sl.performBridgedMove(windows: [win.wid], toSpace: target.id) else {
+            fail("could not build SkyLight's bridged move operation", code: ExitCode.failed)
+        }
+        callMs = msSince(tCall)
+        vlog("bridged move handed to WindowServer in \(callMs) ms")
+
+        // Read-back: the window's Space from SkyLight, until it is the target alone.
+        let deadline = Date().addingTimeInterval(timeout)
+        var reads = 0
+        var confirmed = false
+        while true {
+            readIDs = sl.spaceIDs(forWindow: win.wid)
+            reads += 1
+            if readIDs == [target.id] { confirmed = true; break }
+            if Date() >= deadline { break }
+            // Lets main-queue work the asynchronous operation may schedule run between reads.
+            if CFRunLoopRunInMode(.defaultMode, 0.015, false) == .finished { usleep(15_000) }
+        }
+        confirmMs = msSince(tCall)
+        vlog("read-back: window's Space id(s) \(readIDs) after \(reads) read(s), \(confirmMs) ms")
+        if !confirmed {
+            fail("window \(label) did not show on Space \(target.displayLocalIndex) (id:\(target.id)) within \(String(format: "%.1f", timeout))s (SkyLight has it on Space id(s) \(readIDs.map(String.init).joined(separator: ", ")))",
+                 code: ExitCode.unconfirmed,
+                 extra: [
+                    ("method", .str(chosen)),
+                    ("expected_space_id", .uint64(target.id)),
+                    ("actual_space_ids", .arr(readIDs.map { .uint64($0) })),
+                    ("ms", .int(msSince(t0)))
+                 ])
+        }
+    }
+
+    var visibleAfter = visibleBefore
+    var followMs = 0
+    if switching {
+        let tf = DispatchTime.now().uptimeNanoseconds
+        let movedNote = changed ? "window \(label) moved to Space \(target.displayLocalIndex), but the " : ""
+        let sw = performSwitch(to: target, on: disp, timeout: timeout, dryRun: false,
+                               context: (movedNote, [("moved", .bool(changed)), ("method", .str(chosen))]))
+        visibleAfter = sw.now
+        followMs = msSince(tf)
+    }
+
+    report(dry: false, readIDs: readIDs, visible: visibleAfter,
+           timings: [("call_ms", .int(callMs)), ("confirm_ms", .int(confirmMs)), ("follow_ms", .int(followMs))])
 }
 
 func cmdOpen(_ args: [String]) {
@@ -1963,7 +2281,7 @@ Commands:
   current    Show the active display, active Space, and frontmost window (alias: status)
   windows    Flat, filterable list of windows with display/Space coordinates (alias: wins)
   switch     Switch to a Space by index, relative direction, ID, or UUID (aliases: go, focus)
-  move       Move a window to another display with read-back verification (alias: move-window)
+  move       Move a window to another display, or with --space to another Space on its display (alias: move-window)
   open       Switch to a Space (optional) and open an app, file, or URL (alias: launch)
   watch      Stream live Space change events (JSON Lines with -j)
   help       Show help for a command
@@ -1991,6 +2309,7 @@ Examples:
   \(TOOL_NAME) switch next
   \(TOOL_NAME) switch back
   \(TOOL_NAME) move Safari next --position center
+  \(TOOL_NAME) move front --space 3
   \(TOOL_NAME) open Firefox --space 3
   \(TOOL_NAME) watch -j
 """)
@@ -2092,9 +2411,16 @@ Examples:
     case "move", "move-window":
         print("""
 Usage: \(TOOL_NAME) move <window> <display> [options]
+       \(TOOL_NAME) move <window> --space <space> [--follow] [options]
 
 Moves a window to another display via Accessibility (SIP-safe) and verifies
 the window's new bounds via CoreGraphics read-back.
+
+With --space, moves the window to another Space on its own display through
+SkyLight's bridged window-management operation: SIP stays on, the Space you
+see doesn't change, no mouse or keys are synthesized. The window's Space is
+read back from SkyLight (exit 4 if it never shows within --timeout). Fragile:
+a private macOS API that an update can change or remove (see the README).
 
 Window forms:
   <wid>                    Numeric CGWindowID (from 'windows' or 'list')
@@ -2107,20 +2433,38 @@ Display forms:
   next | prev | other      Cycle to another online display
   main | active            Main or active menu-bar display
 
+Space forms (--space; always on the window's display):
+  <N>                      The Space's number on the display (1 is the leftmost)
+  next | prev              The Space right or left of the window's Space
+  first | last-space       First or last Space on the display
+  current                  The Space the display shows now (brings the window here)
+  back                     The Space the display showed before the last switch
+  id:<space_id> | <uuid>   SkyLight ManagedSpaceID, or Space UUID / unique prefix
+
 Options:
   --title <substr>         Narrow window selection by title substring
-  -p, --position <mode>    Target placement: fit (default), center, keep, maximize
-  --raise                  Raise and focus the window after moving
+  -p, --position <mode>    Display moves: fit (default), center, keep, maximize
+  --raise                  Display moves: raise and focus the window after moving
+  -s, --space <space>      Move to this Space of the window's display instead
+  --follow                 With --space: then switch to that Space (Dock hotkeys,
+                           read back; needs Accessibility, checked before moving)
   -t, --timeout <sec>      Read-back timeout in seconds (default: 3.0)
-  -n, --dry-run            Preview target coordinates without moving
+  -n, --dry-run            Resolve window and target (and --space's method) without moving
   -j, --json               Output transaction result as JSON
   -v, --verbose            Diagnostics on stderr
   -q, --quiet              Suppress stdout text
+
+Exit codes (--space): 0 moved and read back (or already there), 1 not found /
+no SIP-safe method / no Accessibility for --follow, 2 usage, 3 refused (fullscreen
+window or Space, window on every Space, next/prev past the edge), 4 unconfirmed.
 
 Examples:
   \(TOOL_NAME) move focused next
   \(TOOL_NAME) move Safari "LG" --position maximize --raise
   \(TOOL_NAME) move 151088 0 --position center -j
+  \(TOOL_NAME) move front --space 3
+  \(TOOL_NAME) move front --space next --follow
+  \(TOOL_NAME) move 151088 --space current -j      # bring it to the Space you're on
 """)
     case "open", "launch":
         print("""

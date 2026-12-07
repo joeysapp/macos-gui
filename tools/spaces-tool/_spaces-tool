@@ -76,6 +76,40 @@ except Exception:
     _describe -t keywords 'relative space' rel
 }
 
+_spaces-tool_move_spaces() {
+    # move --space takes a Space's number on the window's display, not the global index.
+    local tool=${commands[spaces-tool]}
+    local -a rel spaces
+    rel=(
+        'next:The Space right of the window'\''s Space'
+        'prev:The Space left of the window'\''s Space'
+        'current:The Space the display shows now (bring the window here)'
+        'first:First Space on the display'
+        'last-space:Last Space on the display'
+        'back:The Space the display showed before the last switch'
+    )
+    if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
+        local json line
+        json=$("$tool" list --no-windows -j 2>/dev/null)
+        while IFS= read -r line; do
+            [[ -n $line ]] && spaces+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    for disp in d.get("displays", []):
+        name = disp.get("name", "").replace(":", "\\:")
+        for s in disp.get("spaces", []):
+            shown = " [shown]" if s.get("active") else ""
+            print("{}:Space {} on {} ({}, {} win{})".format(s["display_index"], s["display_index"], name, s["type"], s["window_count"], shown))
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null)
+    fi
+    (( $#spaces )) && _describe -t spaces 'Space on the window'\''s display' spaces
+    _describe -t keywords 'relative Space' rel
+}
+
 _spaces-tool_windows() {
     local tool=${commands[spaces-tool]}
     local -a items
@@ -123,7 +157,7 @@ _spaces-tool() {
         'status:Alias for current'
         'windows:Flat, filterable list of windows with display/Space coordinates'
         'switch:Switch to a Space (index, next, prev, back, id:<n>, UUID)'
-        'move:Move a window to another display with read-back verification'
+        'move:Move a window to another display, or with --space to another Space on its display'
         'open:Switch to a Space (optional) and open an app, file, or URL'
         'watch:Stream live Space change events (NDJSON with -j)'
         'version:Show tool and suite version provenance'
@@ -184,8 +218,10 @@ _spaces-tool() {
                 move|move-window)
                     _arguments $global_opts $tx_opts \
                         '--title[Narrow window match by title substring]:substring:' \
-                        '(-p --position)'{-p,--position}'[Target placement mode]:mode:((fit\:"Proportional position clamped to display (default)" center\:"Center on target display" keep\:"Preserve relative offset" maximize\:"Fill target visible frame"))' \
-                        '--raise[Raise and focus window after moving]' \
+                        '(-p --position -s --space --follow)'{-p,--position}'[Placement on the other display]:mode:((fit\:"Proportional position clamped to display (default)" center\:"Center on target display" keep\:"Preserve relative offset" maximize\:"Fill target visible frame"))' \
+                        '(-s --space --follow)--raise[Raise and focus window after moving to another display]' \
+                        '(-s --space -p --position --raise 2)'{-s,--space}'[Move to this Space of the window'\''s display (fragile: private SkyLight API)]:space:_spaces-tool_move_spaces' \
+                        '(-p --position --raise)--follow[With --space: then switch to that Space (needs Accessibility)]' \
                         '1:window:_spaces-tool_windows' \
                         '2:display:_spaces-tool_displays' && ret=0
                     ;;

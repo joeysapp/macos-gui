@@ -37,6 +37,15 @@
       "says": "switch back to the previously active Space",
       "phrases": ["last space", "previous workspace", "switch back"],
       "do": ["switch", "back", "-j"]
+    },
+    {
+      "name": "move-to-space",
+      "says": "move the front window to another Space on its display",
+      "phrases": ["move window to space", "send window to space", "window to space"],
+      "value": "number",
+      "values": "the Space's number on its display (1 is the leftmost)",
+      "do": ["move", "front", "--space", "{value}", "-j"],
+      "fragile": "moves the window with a private, unexported SkyLight call that a macOS update can break, and 'front' is whichever window is frontmost the moment it runs"
     }
   ]
 }
