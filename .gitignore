@@ -1,6 +1,7 @@
-# Built binaries (keep _*-tool zsh completions tracked)
+# Built binaries (keep _*-tool zsh completions and script-based airplay-tool tracked)
 tools/*-tool/*-tool
 !tools/*-tool/_*-tool
+!tools/airplay-tool/airplay-tool
 
 tmp
 

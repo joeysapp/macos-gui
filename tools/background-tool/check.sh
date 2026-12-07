@@ -12,6 +12,32 @@ fi
 
 print "Running regression suite for background-tool..."
 
+TMP_FIXTURES="$(mktemp -d /tmp/bg-check.XXXXXX)"
+cleanup() { rm -rf "$TMP_FIXTURES" 2>/dev/null || true; }
+trap cleanup EXIT INT TERM
+
+# Generate tiny valid 16x16 PNG fixtures so dynamic HEIC tests run anywhere
+python3 - "$TMP_FIXTURES" <<'PY'
+import os, struct, sys, zlib
+
+def write_png(path, rgb):
+    w, h = 16, 16
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+
+root = sys.argv[1]
+for sub, count in (("apr", 2), ("time", 4), ("solar", 16)):
+    d = os.path.join(root, sub)
+    os.makedirs(d, exist_ok=True)
+    for i in range(1, count + 1):
+        write_png(os.path.join(d, f"{i:02d}_frame.png"), ((i * 15) % 256, 80, 140))
+PY
+
 PASSED=0
 FAILED=0
 
@@ -72,7 +98,7 @@ assert_exit 2 "No arguments" "$BIN"
 assert_exit 2 "Invalid option" "$BIN" --invalid-flag
 assert_exit 2 "Color without arguments" "$BIN" color
 assert_exit 2 "Dynamic without arguments" "$BIN" dynamic
-assert_exit 2 "Dynamic single image error" "$BIN" dynamic /tmp/test_dynamic_apr/01_light.png
+assert_exit 2 "Dynamic single image error" "$BIN" dynamic "$TMP_FIXTURES/apr/01_frame.png"
 assert_json_val "code" "2" "JSON error code on usage error" "$BIN" dynamic -j
 assert_json_val "success" "false" "JSON success=false on usage error" "$BIN" dynamic -j
 
@@ -90,23 +116,20 @@ if [[ -n "$FIRST_UUID" ]]; then
 fi
 
 # 5. Dynamic HEIC builds
-assert_exit 0 "Dynamic build (appearance)" "$BIN" dynamic /tmp/test_dynamic_apr --out /tmp/check_apr.heic -q
-assert_json_val "schedule" "appearance" "JSON schedule mode for apr" "$BIN" dynamic /tmp/test_dynamic_apr --out /tmp/check_apr.heic -j
-assert_json_val "frames" "2" "JSON frame count for apr" "$BIN" dynamic /tmp/test_dynamic_apr --out /tmp/check_apr.heic -j
+assert_exit 0 "Dynamic build (appearance)" "$BIN" dynamic "$TMP_FIXTURES/apr" --out "$TMP_FIXTURES/check_apr.heic" -q
+assert_json_val "schedule" "appearance" "JSON schedule mode for apr" "$BIN" dynamic "$TMP_FIXTURES/apr" --out "$TMP_FIXTURES/check_apr.heic" -j
+assert_json_val "frames" "2" "JSON frame count for apr" "$BIN" dynamic "$TMP_FIXTURES/apr" --out "$TMP_FIXTURES/check_apr.heic" -j
 
-assert_exit 0 "Dynamic build (time)" "$BIN" dynamic /tmp/test_dynamic_time --out /tmp/check_time.heic -q
-assert_json_val "schedule" "time" "JSON schedule mode for time" "$BIN" dynamic /tmp/test_dynamic_time --out /tmp/check_time.heic -j
+assert_exit 0 "Dynamic build (time)" "$BIN" dynamic "$TMP_FIXTURES/time" --out "$TMP_FIXTURES/check_time.heic" -q
+assert_json_val "schedule" "time" "JSON schedule mode for time" "$BIN" dynamic "$TMP_FIXTURES/time" --out "$TMP_FIXTURES/check_time.heic" -j
 
-assert_exit 0 "Dynamic build (solar)" "$BIN" dynamic /tmp/test_dynamic_solar --out /tmp/check_solar.heic -q
-assert_json_val "schedule" "solar" "JSON schedule mode for solar" "$BIN" dynamic /tmp/test_dynamic_solar --out /tmp/check_solar.heic -j
-assert_json_val "frames" "16" "JSON frame count for solar" "$BIN" dynamic /tmp/test_dynamic_solar --out /tmp/check_solar.heic -j
+assert_exit 0 "Dynamic build (solar)" "$BIN" dynamic "$TMP_FIXTURES/solar" --out "$TMP_FIXTURES/check_solar.heic" -q
+assert_json_val "schedule" "solar" "JSON schedule mode for solar" "$BIN" dynamic "$TMP_FIXTURES/solar" --out "$TMP_FIXTURES/check_solar.heic" -j
+assert_json_val "frames" "16" "JSON frame count for solar" "$BIN" dynamic "$TMP_FIXTURES/solar" --out "$TMP_FIXTURES/check_solar.heic" -j
 
 # 6. Dry run
-assert_exit 0 "Set dry run (-n)" "$BIN" set /tmp/check_solar.heic -n -q
-assert_json_val "dry_run" "true" "JSON output on dry run" "$BIN" set /tmp/check_solar.heic -n -j
-
-# Clean up test outputs
-rm -f /tmp/check_apr.heic /tmp/check_time.heic /tmp/check_solar.heic
+assert_exit 0 "Set dry run (-n)" "$BIN" set "$TMP_FIXTURES/check_solar.heic" -n -q
+assert_json_val "dry_run" "true" "JSON output on dry run" "$BIN" set "$TMP_FIXTURES/check_solar.heic" -n -j
 
 print "\nSuite finished: $PASSED passed, $FAILED failed."
 if [[ $FAILED -gt 0 ]]; then

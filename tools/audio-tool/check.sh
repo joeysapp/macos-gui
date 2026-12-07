@@ -63,7 +63,7 @@ trap 'exit 130' INT TERM
 if [[ -z $binary ]]; then
     note "Building an AddressSanitizer copy of $TOOL..."
     mkdir -p "$tmp/bin"
-    if ! swiftc -Onone -sanitize=address "$SRC" -o "$tmp/bin/$TOOL" -Xlinker -sectcreate -Xlinker __TEXT \
+    if ! swiftc -module-cache-path /tmp/mcache -Onone -sanitize=address "$SRC" -o "$tmp/bin/$TOOL" -Xlinker -sectcreate -Xlinker __TEXT \
             -Xlinker __info_plist -Xlinker "$PLIST" > "$tmp/build.log" 2>&1; then
         print -u2 "error: the AddressSanitizer build failed:"
         cat "$tmp/build.log" >&2
