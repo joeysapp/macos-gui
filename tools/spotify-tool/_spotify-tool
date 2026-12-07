@@ -88,14 +88,17 @@ _spotify-tool() {
                 track|now)
                     _arguments $global_opts \
                         '(-f --format)'{-f,--format}'[Custom format template]:template:' \
-                        '(-c --copy)'{-c,--copy}'[Copy field to clipboard]:field:(url uri title artwork)' \
-                        '--open[Open field in default app]:field:(url uri artwork)' && ret=0
+                        '(-c --copy)'{-c,--copy}'[Copy field to clipboard]:field:(url uri title artwork artwork-hd)' \
+                        '--open[Open field in default app]:field:(url uri artwork artwork-hd)' && ret=0
                     ;;
                 play)
                     _arguments $global_opts $tx_opts \
                         '(--in --context)'{--in,--context}'[Context playlist/album URI, URL, or alias]:context:_spotify-tool_aliases' \
+                        '(-i --index --track-index)'{-i,--index,--track-index}'[1-based track index in context (1..500)]:index:(1 2 3 4 5)' \
+                        '--type[Interpret bare 22-char ID as type]:type:(track album playlist artist episode show)' \
+                        '--keep-shuffle[Do not temporarily disable shuffle during index stepping]' \
                         '--launch[Launch Spotify.app if not running]' \
-                        '1:uri or alias:_spotify-tool_aliases' && ret=0
+                        '1:uri, index, or alias:_spotify-tool_aliases' && ret=0
                     ;;
                 pause|next|quit)
                     _arguments $global_opts $tx_opts && ret=0
@@ -149,7 +152,11 @@ _spotify-tool() {
                     )
                     if (( CURRENT == 2 )); then
                         _describe -t alias-subcmds 'alias subcommand' alias_cmds && ret=0
-                    elif [[ $words[2] == (get|rm|remove|del|delete) && CURRENT == 3 ]]; then
+                    elif [[ $words[2] == get && CURRENT == 3 ]]; then
+                        _spotify-tool_aliases && ret=0
+                    elif [[ $words[2] == get && CURRENT -ge 4 ]]; then
+                        _values 'format' '--uri[Canonical spotify: URI]' '--url[Canonical open.spotify.com URL]' '--share-url[Original URL preserving query params]' && ret=0
+                    elif [[ $words[2] == (rm|remove|del|delete) && CURRENT == 3 ]]; then
                         _spotify-tool_aliases && ret=0
                     fi
                     ;;

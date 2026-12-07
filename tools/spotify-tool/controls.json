@@ -58,10 +58,10 @@
     },
     {
       "name": "spotify-play-uri",
-      "says": "start playing a Spotify track, album, playlist, artist, alias, or '<track> in <context>'",
+      "says": "start playing a Spotify track, album, playlist, artist, alias, '<track> in <context>', or '<N> in <playlist|album|alias>'",
       "phrases": ["play spotify uri", "spotify uri", "play on spotify"],
       "value": "text",
-      "values": "Spotify URI, open.spotify.com URL, saved alias, or '<uri> in <context-uri>'",
+      "values": "Spotify URI, open.spotify.com URL, saved alias, '<track-id|uri> in <context>', or '<N> in <playlist|album|alias>'",
       "do": ["play", "{value}", "-j"]
     },
     {
@@ -286,6 +286,13 @@
       "phrases": ["artwork url", "album art", "cover art"],
       "get": ["track", "-j"],
       "read": "track.artwork_url"
+    },
+    {
+      "name": "spotify-artwork-url-hd",
+      "says": "upgraded 640x640 full-size HTTPS album artwork URL of the current Spotify track",
+      "phrases": ["high res artwork", "hd album art", "full size cover art"],
+      "get": ["track", "-j"],
+      "read": "track.artwork_url_hd"
     },
     {
       "name": "spotify-aliases",

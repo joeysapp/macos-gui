@@ -115,13 +115,36 @@ assert_json_expr 0 "d['success'] is True and len(d['aliases'])==2" "alias list r
 assert_json_expr 0 "d['success'] is True and d['uri']=='spotify:track:7IjFVDzHNxAAWoMwl2XRm5'" "alias get resolves saved alias" "$BIN" alias get redeyes -j
 assert_json_expr 1 "d['success'] is False and d['code']==1" "alias get nonexistent fails (exit 1)" "$BIN" alias get nope -j
 
-# 4. Dry-run URI, context & alias resolution (non-destructive)
+# 4. Dry-run URI, context, bare ID, index & query-param preservation (non-destructive)
 assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_uri']=='spotify:track:7IjFVDzHNxAAWoMwl2XRm5'" \
     "play alias --dry-run resolves alias" "$BIN" play redeyes --dry-run -j
 assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_uri']=='spotify:track:7IjFVDzHNxAAWoMwl2XRm5' and d['context_uri']=='spotify:playlist:3pCz4zMeSm7yIU7fslKih1'" \
     "play track --in context --dry-run resolves both" "$BIN" play redeyes --in focus --dry-run -j
 assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_uri']=='spotify:track:7IjFVDzHNxAAWoMwl2XRm5' and d['context_uri']=='spotify:playlist:3pCz4zMeSm7yIU7fslKih1'" \
     "play '<track> in <context>' --dry-run single-value form" "$BIN" play "redeyes in focus" --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_uri']=='spotify:track:7IjFVDzHNxAAWoMwl2XRm5' and d['context_uri']=='spotify:playlist:3pCz4zMeSm7yIU7fslKih1'" \
+    "play unquoted <bare-track-id> in <context> --dry-run" "$BIN" play 7IjFVDzHNxAAWoMwl2XRm5 in focus --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_index']==3 and d['steps_to_skip']==2 and d['context_uri']=='spotify:playlist:3pCz4zMeSm7yIU7fslKih1'" \
+    "play '<N> in <context>' --dry-run (voice/single-value index)" "$BIN" play "3 in focus" --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_index']==4 and d['steps_to_skip']==3 and d['context_uri']=='spotify:playlist:3pCz4zMeSm7yIU7fslKih1'" \
+    "play unquoted <N> in <context> --dry-run" "$BIN" play 4 in focus --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_index']==2 and d['context_uri']=='spotify:playlist:3pCz4zMeSm7yIU7fslKih1'" \
+    "play 'track <N> in <context>' --dry-run" "$BIN" play "track 2 in focus" --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_index']==5 and d['context_uri']=='spotify:playlist:3pCz4zMeSm7yIU7fslKih1'" \
+    "play <context> --index <N> --dry-run" "$BIN" play focus --index 5 --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_uri']=='spotify:playlist:3pCz4zMeSm7yIU7fslKih1' and d['query_params'].get('s')=='collabToken' and d['query_params'].get('pt')=='abc'" \
+    "play schemeless open.spotify.com URL preserves ?s= & ?pt= params" \
+    "$BIN" play "open.spotify.com/playlist/3pCz4zMeSm7yIU7fslKih1?s=collabToken&pt=abc" --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['dry_run'] is True and d['target_uri']=='spotify:track:7IjFVDzHNxAAWoMwl2XRm5' and d['query_params'].get('si')=='q99'" \
+    "play spotify: URI with trailing ?si= query parses cleanly" \
+    "$BIN" play "spotify:track:7IjFVDzHNxAAWoMwl2XRm5?si=q99" --dry-run -j
+assert_json_expr 0 "d['success'] is True and d['uri']=='spotify:playlist:3pCz4zMeSm7yIU7fslKih1' and d['share_url'].endswith('?s=editPerm') and d['query_params']['s']=='editPerm'" \
+    "alias set preserves collaborative ?s= share_url alongside normalized uri" \
+    "$BIN" alias set collab "https://open.spotify.com/playlist/3pCz4zMeSm7yIU7fslKih1?s=editPerm" -j
+assert_json_expr 0 "d['success'] is True and d['share_url'].endswith('?s=editPerm')" \
+    "alias get returns preserved share_url" "$BIN" alias get collab -j
+assert_exit 0 "alias get --share-url prints preserved URL" "$BIN" alias get collab --share-url
+assert_json_expr 0 "d['success'] is True and d['removed']=='collab'" "alias rm deletes collab" "$BIN" alias rm collab -j
 assert_json_expr 0 "d['success'] is True and d['removed']=='focus'" "alias rm deletes entry" "$BIN" alias rm focus -j
 
 # 5. History empty & clear (isolated XDG_STATE_HOME)

@@ -307,47 +307,169 @@ func loadHistory(limit: Int) -> [HistoryEntry] {
 
 let validSpotifyTypes: Set<String> = ["track", "album", "playlist", "artist", "episode", "show", "user", "collection"]
 
-func normalizeSpotifyURI(_ raw: String, aliases: [String: String]? = nil) -> String? {
+struct SpotifyTarget {
+    let uri: String
+    let kind: String
+    let itemID: String
+    let canonicalURL: String?
+    let originalURL: String?
+    let query: String?
+    let queryParams: [String: String]
+
+    var shareURL: String? { originalURL ?? canonicalURL }
+
+    var queryParamsJSON: JSON {
+        let pairs: [(String, JSON)] = queryParams.keys.sorted().map { ($0, .str(queryParams[$0] ?? "")) }
+        return .obj(pairs)
+    }
+}
+
+func isBareSpotifyID(_ s: String) -> Bool {
+    guard s.count == 22 else { return false }
+    return s.unicodeScalars.allSatisfy {
+        ($0.value >= 48 && $0.value <= 57) ||
+        ($0.value >= 65 && $0.value <= 90) ||
+        ($0.value >= 97 && $0.value <= 122)
+    }
+}
+
+func parseQueryString(_ q: String?) -> [String: String] {
+    guard let q = q, !q.isEmpty else { return [:] }
+    var comps = URLComponents()
+    comps.percentEncodedQuery = q
+    var out: [String: String] = [:]
+    for item in comps.queryItems ?? [] {
+        out[item.name] = item.value ?? ""
+    }
+    return out
+}
+
+func parseSpotifyTarget(_ raw: String, aliases: [String: String]? = nil, defaultBareKind: String? = nil) -> SpotifyTarget? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
 
-    // Alias lookup first
+    // 1. Alias lookup first (aliases may store a canonical spotify: URI or a full URL preserving query params like ?s= / ?pt=)
     let map = aliases ?? loadAliases()
     if let mapped = map[trimmed] ?? map[trimmed.lowercased()] {
-        return normalizeSpotifyURI(mapped, aliases: [:])
+        return parseSpotifyTarget(mapped, aliases: [:], defaultBareKind: defaultBareKind)
     }
 
-    // Already a spotify:... URI
+    // 2. spotify:<type>:<id>[?query][#frag]
     if trimmed.lowercased().hasPrefix("spotify:") {
-        let parts = trimmed.split(separator: ":").map(String.init)
+        var core = trimmed
+        var rawQuery: String? = nil
+        if let hashIdx = core.firstIndex(of: "#") { core = String(core[..<hashIdx]) }
+        if let qIdx = core.firstIndex(of: "?") {
+            rawQuery = String(core[core.index(after: qIdx)...])
+            core = String(core[..<qIdx])
+        }
+        let parts = core.split(separator: ":").map(String.init)
         guard parts.count >= 3 else { return nil }
+        if parts.count >= 5 && parts[1].lowercased() == "user" && parts[3].lowercased() == "playlist" {
+            let pid = parts[4]
+            let uri = "spotify:playlist:\(pid)"
+            let canon = spotifyURItoHTTPS(uri)
+            let orig = (rawQuery != nil && !rawQuery!.isEmpty && canon != nil) ? "\(canon!)?\(rawQuery!)" : nil
+            return SpotifyTarget(uri: uri, kind: "playlist", itemID: pid, canonicalURL: canon,
+                                 originalURL: orig, query: rawQuery, queryParams: parseQueryString(rawQuery))
+        }
         let kind = parts[1].lowercased()
-        guard validSpotifyTypes.contains(kind) || kind == "local" else { return nil }
-        return trimmed
+        let ident = parts[2]
+        guard (validSpotifyTypes.contains(kind) || kind == "local"), !ident.isEmpty else { return nil }
+        let uri = kind == "local" ? core : "spotify:\(kind):\(ident)"
+        let canon = spotifyURItoHTTPS(uri)
+        let orig = (rawQuery != nil && !rawQuery!.isEmpty && canon != nil) ? "\(canon!)?\(rawQuery!)" : nil
+        return SpotifyTarget(uri: uri, kind: kind, itemID: ident, canonicalURL: canon,
+                             originalURL: orig, query: rawQuery, queryParams: parseQueryString(rawQuery))
     }
 
-    // open.spotify.com or play.spotify.com HTTPS/HTTP URL (handles /intl-xx/<type>/<id>?si=...)
-    if let u = URL(string: trimmed),
-       let host = u.host?.lowercased(),
+    // 3. Shorthand <type>:<id>[?query] (e.g. track:7IjF..., playlist:3pCz..., album:...)
+    if let colon = trimmed.firstIndex(of: ":"), !trimmed.contains("://") {
+        let prefix = String(trimmed[..<colon]).lowercased()
+        if validSpotifyTypes.contains(prefix) {
+            return parseSpotifyTarget("spotify:\(trimmed)", aliases: [:], defaultBareKind: defaultBareKind)
+        }
+    }
+
+    // 4. open.spotify.com or play.spotify.com URL (with or without https:// scheme, handles /intl-xx/, /embed/, /user/<u>/playlist/<p>, ?si=/?s=/?pt=, #frag)
+    var candidateURL = trimmed
+    let lowerTrimmed = trimmed.lowercased()
+    if lowerTrimmed.hasPrefix("open.spotify.com/") || lowerTrimmed.hasPrefix("play.spotify.com/") {
+        candidateURL = "https://\(trimmed)"
+    }
+    if let urlComps = URLComponents(string: candidateURL),
+       let host = urlComps.host?.lowercased(),
        (host == "open.spotify.com" || host == "play.spotify.com" || host.hasSuffix(".spotify.com")) {
-        var comps = u.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        var comps = urlComps.path.split(separator: "/").map(String.init).filter { !$0.isEmpty }
         if let first = comps.first, first.lowercased().hasPrefix("intl-") {
             comps.removeFirst()
         }
-        // Handle /user/<user>/playlist/<id>
-        if comps.count >= 4 && comps[0].lowercased() == "user" && comps[2].lowercased() == "playlist" {
-            return "spotify:playlist:\(comps[3])"
+        if let first = comps.first, first.lowercased() == "embed" {
+            comps.removeFirst()
         }
-        if comps.count >= 2 {
-            let kind = comps[0].lowercased()
-            let ident = comps[1]
-            if validSpotifyTypes.contains(kind) && !ident.isEmpty {
-                return "spotify:\(kind):\(ident)"
+        let rawQuery = urlComps.percentEncodedQuery
+        let qParams = parseQueryString(rawQuery)
+        var kind: String? = nil
+        var ident: String? = nil
+        if comps.count >= 4 && comps[0].lowercased() == "user" && comps[2].lowercased() == "playlist" {
+            kind = "playlist"
+            ident = comps[3]
+        } else if comps.count >= 2 {
+            let k = comps[0].lowercased()
+            if validSpotifyTypes.contains(k) && !comps[1].isEmpty {
+                kind = k
+                ident = comps[1]
             }
+        }
+        if let k = kind, let id = ident {
+            let uri = "spotify:\(k):\(id)"
+            let canon = spotifyURItoHTTPS(uri)
+            let hasQuery = (rawQuery != nil && !rawQuery!.isEmpty)
+            let orig = hasQuery ? candidateURL : nil
+            return SpotifyTarget(uri: uri, kind: k, itemID: id, canonicalURL: canon,
+                                 originalURL: orig, query: hasQuery ? rawQuery : nil, queryParams: qParams)
         }
     }
 
+    // 5. Bare 22-char base62 Spotify ID when a default kind is known (e.g. left side of "<track-id> in <context>")
+    if let bareKind = defaultBareKind, validSpotifyTypes.contains(bareKind), isBareSpotifyID(trimmed) {
+        let uri = "spotify:\(bareKind):\(trimmed)"
+        return SpotifyTarget(uri: uri, kind: bareKind, itemID: trimmed, canonicalURL: spotifyURItoHTTPS(uri),
+                             originalURL: nil, query: nil, queryParams: [:])
+    }
+
     return nil
+}
+
+func normalizeSpotifyURI(_ raw: String, aliases: [String: String]? = nil, defaultBareKind: String? = nil) -> String? {
+    parseSpotifyTarget(raw, aliases: aliases, defaultBareKind: defaultBareKind)?.uri
+}
+
+func parseTrackIndexSpec(_ raw: String) -> Int? {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if s.hasPrefix("track ") {
+        s = String(s.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+    }
+    if s.hasPrefix("#") {
+        s = String(s.dropFirst())
+    }
+    guard let n = Int(s), n >= 1 else { return nil }
+    return n
+}
+
+func upgradeSpotifyArtworkURL(_ raw: String?) -> String? {
+    guard let raw = raw, !raw.isEmpty else { return nil }
+    // Spotify CDN size prefixes on i.scdn.co/image/:
+    //   ab67616d00004851 = 64x64, ab67616d00001e02 = 300x300, ab67616d0000b273 = 640x640 (full cover)
+    if raw.contains("scdn.co/image/") {
+        if raw.contains("ab67616d00004851") {
+            return raw.replacingOccurrences(of: "ab67616d00004851", with: "ab67616d0000b273")
+        }
+        if raw.contains("ab67616d00001e02") {
+            return raw.replacingOccurrences(of: "ab67616d00001e02", with: "ab67616d0000b273")
+        }
+    }
+    return raw
 }
 
 func spotifyURItoHTTPS(_ uri: String) -> String? {
@@ -494,6 +616,7 @@ struct TrackInfo {
 
     var uri: String { !id.isEmpty ? id : spotifyURL }
     var httpsURL: String? { spotifyURItoHTTPS(uri) }
+    var artworkURLHD: String? { upgradeSpotifyArtworkURL(artworkURL) }
     var durationS: Double { Double(durationMs) / 1000.0 }
     var durationFmt: String { formatDuration(durationS) }
 
@@ -515,7 +638,8 @@ struct TrackInfo {
             ("played_count", .int(playedCount)),
             ("starred", starred.map { .bool($0) } ?? .null),
             ("popularity", popularity.map { .int($0) } ?? .null),
-            ("artwork_url", artworkURL.map { .str($0) } ?? .null)
+            ("artwork_url", artworkURL.map { .str($0) } ?? .null),
+            ("artwork_url_hd", artworkURLHD.map { .str($0) } ?? .null)
         ])
     }
 }
@@ -895,7 +1019,8 @@ func applyTemplate(_ template: String, snap: SpotifySnapshot) -> String {
         "{played_count}": t.map { String($0.playedCount) } ?? "0",
         "{starred}": t?.starred.map { $0 ? "true" : "false" } ?? "",
         "{popularity}": t?.popularity.map { String($0) } ?? "",
-        "{artwork_url}": t?.artworkURL ?? ""
+        "{artwork_url}": t?.artworkURL ?? "",
+        "{artwork_url_hd}": t?.artworkURLHD ?? ""
     ]
 
     var out = template
@@ -1028,8 +1153,8 @@ func cmdTrack(_ args: [String]) {
             if i + 1 < args.count && !args[i + 1].hasPrefix("-") {
                 i += 1
                 let mode = args[i].lowercased()
-                guard ["url", "uri", "title", "artwork"].contains(mode) else {
-                    fail("invalid --copy target '\(args[i])' (expected url, uri, title, or artwork)", code: ExitCode.usage)
+                guard ["url", "uri", "title", "artwork", "artwork-hd"].contains(mode) else {
+                    fail("invalid --copy target '\(args[i])' (expected url, uri, title, artwork, or artwork-hd)", code: ExitCode.usage)
                 }
                 copyField = mode
             } else {
@@ -1039,8 +1164,8 @@ func cmdTrack(_ args: [String]) {
             if i + 1 < args.count && !args[i + 1].hasPrefix("-") {
                 i += 1
                 let mode = args[i].lowercased()
-                guard ["url", "uri", "artwork"].contains(mode) else {
-                    fail("invalid --open target '\(args[i])' (expected url, uri, or artwork)", code: ExitCode.usage)
+                guard ["url", "uri", "artwork", "artwork-hd"].contains(mode) else {
+                    fail("invalid --open target '\(args[i])' (expected url, uri, artwork, or artwork-hd)", code: ExitCode.usage)
                 }
                 openField = mode
             } else {
@@ -1069,6 +1194,9 @@ func cmdTrack(_ args: [String]) {
         case "artwork":
             guard let art = t.artworkURL else { fail("current track has no artwork URL", code: ExitCode.failed) }
             copiedVal = art
+        case "artwork-hd":
+            guard let art = t.artworkURLHD else { fail("current track has no artwork URL", code: ExitCode.failed) }
+            copiedVal = art
         default: break
         }
         if let v = copiedVal { copyToClipboard(v) }
@@ -1081,6 +1209,9 @@ func cmdTrack(_ args: [String]) {
         case "url": openedVal = t.httpsURL ?? t.uri
         case "artwork":
             guard let art = t.artworkURL else { fail("current track has no artwork URL", code: ExitCode.failed) }
+            openedVal = art
+        case "artwork-hd":
+            guard let art = t.artworkURLHD else { fail("current track has no artwork URL", code: ExitCode.failed) }
             openedVal = art
         default: break
         }
@@ -1121,6 +1252,7 @@ func cmdTrack(_ args: [String]) {
     say("URI:          \(t.uri)")
     if let u = t.httpsURL { say("URL:          \(u)") }
     if let art = t.artworkURL { say("Artwork URL:  \(art)") }
+    if let hd = t.artworkURLHD, hd != t.artworkURL { say("Artwork HD:   \(hd)") }
     say("Played Count: \(t.playedCount)")
     if let st = t.starred { say("Starred:      \(st)") }
     if let pop = t.popularity { say("Popularity:   \(pop)") }
@@ -1130,8 +1262,11 @@ func cmdTrack(_ args: [String]) {
 
 func cmdPlay(_ args: [String]) {
     helpTopic = "play"
-    var uriArg: String? = nil
+    var positional: [String] = []
     var contextArg: String? = nil
+    var indexArg: Int? = nil
+    var bareTypeArg: String? = nil
+    var keepShuffle = false
     var launch = false
     var dryRun = false
     var timeout = 4.0
@@ -1144,6 +1279,20 @@ func cmdPlay(_ args: [String]) {
             i += 1
             guard i < args.count else { fail("--in requires a context URI, URL, or alias", code: ExitCode.usage) }
             contextArg = args[i]
+        case "-i", "--index", "--track-index":
+            i += 1
+            guard i < args.count, let idx = parseTrackIndexSpec(args[i]), idx <= 500 else {
+                fail("--index requires a 1-based track index between 1 and 500", code: ExitCode.usage)
+            }
+            indexArg = idx
+        case "--type":
+            i += 1
+            guard i < args.count, validSpotifyTypes.contains(args[i].lowercased()) else {
+                fail("--type requires one of: track, album, playlist, artist, episode, show", code: ExitCode.usage)
+            }
+            bareTypeArg = args[i].lowercased()
+        case "--keep-shuffle":
+            keepShuffle = true
         case "--launch":
             launch = true
         case "-n", "--dry-run":
@@ -1156,62 +1305,113 @@ func cmdPlay(_ args: [String]) {
             timeout = t
         default:
             if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
-            if uriArg == nil {
-                uriArg = a
-            } else {
-                fail("unexpected argument '\(a)'", code: ExitCode.usage)
-            }
+            positional.append(a)
         }
         i += 1
     }
 
     let t0 = DispatchTime.now().uptimeNanoseconds
 
-    var resolvedURI: String? = nil
-    var resolvedContext: String? = nil
-    if let raw = uriArg {
-        // Also accept "<uri|url|alias> in <context-uri|url|alias>" for single-value callers (e.g. controls.json)
-        if contextArg == nil, let range = raw.range(of: " in ", options: .caseInsensitive) {
-            let left = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let right = String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let normLeft = normalizeSpotifyURI(left) else {
-                fail("invalid Spotify URI, open.spotify.com URL, or unknown alias: '\(left)'", code: ExitCode.usage)
-            }
-            guard let normRight = normalizeSpotifyURI(right) else {
-                fail("invalid context Spotify URI, URL, or alias: '\(right)'", code: ExitCode.usage)
-            }
-            resolvedURI = normLeft
-            resolvedContext = normRight
+    var resolvedTarget: SpotifyTarget? = nil
+    var resolvedContext: SpotifyTarget? = nil
+    var targetIndex: Int? = indexArg
+
+    // Accept unquoted "<track|N> in <context>" or "track <N> in <context>" as well as quoted single-value forms
+    var leftRaw: String? = nil
+    var rightRaw: String? = contextArg
+    if positional.count == 1 {
+        let raw = positional[0]
+        if rightRaw == nil, let range = raw.range(of: " in ", options: .caseInsensitive) {
+            leftRaw = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            rightRaw = String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
-            guard let norm = normalizeSpotifyURI(raw) else {
-                fail("invalid Spotify URI, open.spotify.com URL, or unknown alias: '\(raw)'", code: ExitCode.usage)
-            }
-            resolvedURI = norm
+            leftRaw = raw
         }
+    } else if positional.count == 3 && positional[1].lowercased() == "in" && rightRaw == nil {
+        leftRaw = positional[0]
+        rightRaw = positional[2]
+    } else if positional.count == 4 && positional[0].lowercased() == "track" && positional[2].lowercased() == "in" && rightRaw == nil {
+        leftRaw = "track \(positional[1])"
+        rightRaw = positional[3]
+    } else if !positional.isEmpty {
+        fail("unexpected arguments '\(positional.joined(separator: " "))' (expected [uri|url|alias] or '<track|N> in <context>')", code: ExitCode.usage)
     }
 
-    if let rawCtx = contextArg {
-        guard let norm = normalizeSpotifyURI(rawCtx) else {
+    if let rawCtx = rightRaw {
+        guard let ctx = parseSpotifyTarget(rawCtx, defaultBareKind: bareTypeArg) else {
             fail("invalid context Spotify URI, URL, or alias: '\(rawCtx)'", code: ExitCode.usage)
         }
-        resolvedContext = norm
+        resolvedContext = ctx
     }
 
-    if resolvedContext != nil && resolvedURI == nil {
-        fail("--in requires a track/item URI or alias to play", code: ExitCode.usage)
+    if let rawLeft = leftRaw {
+        if let ctx = resolvedContext {
+            // Left side of "<left> in <context>" can be a 1-based index (e.g. "3", "#3", "track 3") OR a track URI/URL/alias/bare-22-char-id
+            if targetIndex == nil, let idx = parseTrackIndexSpec(rawLeft) {
+                guard idx <= 500 else { fail("track index must be between 1 and 500", code: ExitCode.usage) }
+                targetIndex = idx
+                _ = ctx
+            } else {
+                guard let parsed = parseSpotifyTarget(rawLeft, defaultBareKind: bareTypeArg ?? "track") else {
+                    fail("invalid Spotify track URI, URL, ID, index, or alias: '\(rawLeft)'", code: ExitCode.usage)
+                }
+                resolvedTarget = parsed
+            }
+        } else if targetIndex != nil {
+            // Form: `play <context> --index <N>`
+            guard let ctx = parseSpotifyTarget(rawLeft, defaultBareKind: bareTypeArg) else {
+                fail("invalid context Spotify URI, URL, or alias: '\(rawLeft)'", code: ExitCode.usage)
+            }
+            resolvedContext = ctx
+        } else {
+            guard let parsed = parseSpotifyTarget(rawLeft, defaultBareKind: bareTypeArg) else {
+                fail("invalid Spotify URI, open.spotify.com URL, or unknown alias: '\(rawLeft)'", code: ExitCode.usage)
+            }
+            resolvedTarget = parsed
+        }
+    }
+
+    if resolvedContext != nil && resolvedTarget == nil && targetIndex == nil {
+        fail("--in requires a track URI, ID, alias, or 1-based index to play", code: ExitCode.usage)
+    }
+    if targetIndex != nil && resolvedContext == nil {
+        fail("--index requires a playlist or album context URI, URL, or alias", code: ExitCode.usage)
+    }
+
+    let resolvedURI = resolvedTarget?.uri
+    let resolvedContextURI = resolvedContext?.uri
+
+    func extraTargetFields() -> [(String, JSON)] {
+        var extra: [(String, JSON)] = []
+        if let u = resolvedURI { extra.append(("target_uri", .str(u))) }
+        if let c = resolvedContextURI { extra.append(("context_uri", .str(c))) }
+        if let idx = targetIndex {
+            extra.append(("target_index", .int(idx)))
+            extra.append(("steps_to_skip", .int(max(0, idx - 1))))
+        }
+        if let orig = resolvedTarget?.originalURL ?? resolvedContext?.originalURL {
+            extra.append(("share_url", .str(orig)))
+        }
+        if let tq = resolvedTarget?.query, !tq.isEmpty {
+            extra.append(("query", .str(tq)))
+            extra.append(("query_params", resolvedTarget!.queryParamsJSON))
+        } else if let cq = resolvedContext?.query, !cq.isEmpty {
+            extra.append(("query", .str(cq)))
+            extra.append(("query_params", resolvedContext!.queryParamsJSON))
+        }
+        return extra
     }
 
     if dryRun {
         let snap = readSnapshot(allowNotRunning: true)
         let ms = elapsedMs(since: t0)
         if jsonMode {
-            var extra: [(String, JSON)] = []
-            if let u = resolvedURI { extra.append(("target_uri", .str(u))) }
-            if let c = resolvedContext { extra.append(("context_uri", .str(c))) }
-            emitEnvelope(snap: snap, changed: true, dryRun: true, ms: ms, extra: extra)
+            emitEnvelope(snap: snap, changed: true, dryRun: true, ms: ms, extra: extraTargetFields())
         } else {
-            if let u = resolvedURI {
-                let ctxPart = resolvedContext.map { " in context \($0)" } ?? ""
+            if let idx = targetIndex, let ctx = resolvedContextURI {
+                say("[dry-run] Would play track #\(idx) in context \(ctx) (start context + \(max(0, idx - 1)) next-track hop(s))")
+            } else if let u = resolvedURI {
+                let ctxPart = resolvedContextURI.map { " in context \($0)" } ?? ""
                 say("[dry-run] Would play \(u)\(ctxPart)")
             } else {
                 say("[dry-run] Would resume Spotify playback")
@@ -1223,9 +1423,77 @@ func cmdPlay(_ args: [String]) {
     _ = launchSpotifyIfNeeded(shouldLaunch: launch, background: true, timeout: max(timeout, 6.0))
     let before = readSnapshot(allowNotRunning: false)
 
+    // Index-based context playback: `<N> in <playlist|album>` or `<context> --index <N>`
+    if let idx = targetIndex, let ctxURI = resolvedContextURI {
+        let wasShuffling = before.player?.shuffling ?? false
+        if wasShuffling && !keepShuffle {
+            vlog("temporarily disabling shuffle for deterministic index #\(idx) playback")
+            execSpotifyCommand("set shuffling to false")
+            _ = waitForCondition(timeout: 1.5) { $0.player?.shuffling == false }
+        }
+        let escCtx = escapeAppleScriptString(ctxURI)
+        vlog("play track \"\(escCtx)\" (index #\(idx))")
+        execSpotifyCommand("play track \"\(escCtx)\"")
+
+        var res = waitForCondition(timeout: timeout) { s in
+            guard let p = s.player else { return false }
+            return p.state == "playing" && s.track != nil
+        }
+        if !res.confirmed {
+            if wasShuffling && !keepShuffle { execSpotifyCommand("set shuffling to true") }
+            let ms = elapsedMs(since: t0)
+            fail("playback of context '\(ctxURI)' was not confirmed within \(String(format: "%.1f", timeout))s (state: \(res.snap.player?.state ?? "unknown"))",
+                 code: ExitCode.unconfirmed, extra: extraTargetFields() + [("ms", .int(ms))])
+        }
+
+        var stepsSkipped = 0
+        if idx > 1 {
+            let hopTimeout = min(max(timeout, 2.0), 4.0)
+            for step in 2...idx {
+                let prevURI = res.snap.track?.uri
+                vlog("index hop \(step)/\(idx): next track")
+                execSpotifyCommand("next track")
+                let hop = waitForCondition(timeout: hopTimeout, pollUs: 60_000) { s in
+                    guard let cur = s.track?.uri else { return false }
+                    return cur != prevURI
+                }
+                res = hop
+                if !hop.confirmed {
+                    if wasShuffling && !keepShuffle { execSpotifyCommand("set shuffling to true") }
+                    let ms = elapsedMs(since: t0)
+                    fail("failed to advance to track #\(step) of \(idx) in '\(ctxURI)' (context may have fewer tracks)",
+                         code: ExitCode.unconfirmed,
+                         extra: extraTargetFields() + [("steps_skipped", .int(stepsSkipped)), ("ms", .int(ms))])
+                }
+                stepsSkipped += 1
+            }
+        }
+
+        if wasShuffling && !keepShuffle {
+            vlog("restoring previous shuffle=true state")
+            execSpotifyCommand("set shuffling to true")
+        }
+
+        let ms = elapsedMs(since: t0)
+        var st = loadState()
+        st.lastURI = ctxURI
+        saveState(st)
+        if let tr = res.snap.track { appendHistory(tr) }
+
+        if jsonMode {
+            emitEnvelope(snap: res.snap, changed: true, ms: ms,
+                         extra: extraTargetFields() + [("steps_skipped", .int(stepsSkipped))])
+        } else if let tr = res.snap.track {
+            say("▶ Playing #\(idx) \(paint(tr.name, "1")) — \(tr.artist) in \(ctxURI) (\(ms)ms)")
+        } else {
+            say("▶ Playing #\(idx) in \(ctxURI) (\(ms)ms)")
+        }
+        return
+    }
+
     if let targetURI = resolvedURI {
         let escURI = escapeAppleScriptString(targetURI)
-        if let ctxURI = resolvedContext {
+        if let ctxURI = resolvedContextURI {
             let escCtx = escapeAppleScriptString(ctxURI)
             vlog("play track \"\(escURI)\" in context \"\(escCtx)\"")
             execSpotifyCommand("play track \"\(escURI)\" in context \"\(escCtx)\"")
@@ -1248,7 +1516,7 @@ func cmdPlay(_ args: [String]) {
         if !res.confirmed {
             fail("playback of '\(targetURI)' was not confirmed within \(String(format: "%.1f", timeout))s (state: \(res.snap.player?.state ?? "unknown"))",
                  code: ExitCode.unconfirmed,
-                 extra: [("target_uri", .str(targetURI)), ("ms", .int(ms))])
+                 extra: extraTargetFields() + [("ms", .int(ms))])
         }
 
         var st = loadState()
@@ -1257,9 +1525,7 @@ func cmdPlay(_ args: [String]) {
         if let tr = res.snap.track { appendHistory(tr) }
 
         if jsonMode {
-            var extra: [(String, JSON)] = [("target_uri", .str(targetURI))]
-            if let c = resolvedContext { extra.append(("context_uri", .str(c))) }
-            emitEnvelope(snap: res.snap, changed: true, ms: ms, extra: extra)
+            emitEnvelope(snap: res.snap, changed: true, ms: ms, extra: extraTargetFields())
         } else if let tr = res.snap.track {
             say("▶ Playing \(paint(tr.name, "1")) — \(tr.artist) (\(ms)ms)")
         } else {
@@ -2305,6 +2571,25 @@ func cmdWait(_ args: [String]) {
     RunLoop.main.run()
 }
 
+func aliasEntryJSON(name: String, stored: String) -> JSON {
+    let parsed = parseSpotifyTarget(stored, aliases: [:])
+    let uri = parsed?.uri ?? stored
+    let url = parsed?.canonicalURL ?? spotifyURItoHTTPS(uri)
+    var fields: [(String, JSON)] = [
+        ("name", .str(name)),
+        ("uri", .str(uri)),
+        ("url", url.map { .str($0) } ?? .null)
+    ]
+    if let orig = parsed?.originalURL {
+        fields.append(("share_url", .str(orig)))
+    }
+    if let q = parsed?.query, !q.isEmpty {
+        fields.append(("query", .str(q)))
+        fields.append(("query_params", parsed!.queryParamsJSON))
+    }
+    return .obj(fields)
+}
+
 func cmdAlias(_ args: [String]) {
     helpTopic = "alias"
     let sub = args.first?.lowercased() ?? "list"
@@ -2316,14 +2601,7 @@ func cmdAlias(_ args: [String]) {
         let map = loadAliases()
         let sorted = map.keys.sorted()
         if jsonMode {
-            let items: [JSON] = sorted.map { k in
-                let uri = map[k] ?? ""
-                return .obj([
-                    ("name", .str(k)),
-                    ("uri", .str(uri)),
-                    ("url", spotifyURItoHTTPS(uri).map { .str($0) } ?? .null)
-                ])
-            }
+            let items: [JSON] = sorted.map { aliasEntryJSON(name: $0, stored: map[$0] ?? "") }
             emit(.obj([
                 ("success", .bool(true)),
                 ("path", .str(aliasesFileURL().path)),
@@ -2336,47 +2614,96 @@ func cmdAlias(_ args: [String]) {
             return
         }
         for k in sorted {
-            say("\(paint(k, "1")) -> \(map[k] ?? "")")
+            let stored = map[k] ?? ""
+            if let parsed = parseSpotifyTarget(stored, aliases: [:]), let q = parsed.query, !q.isEmpty {
+                say("\(paint(k, "1")) -> \(parsed.uri)  (share query preserved: ?\(q))")
+            } else {
+                say("\(paint(k, "1")) -> \(stored)")
+            }
         }
 
     case "get":
-        guard rest.count == 1 else { fail("alias get requires <name>", code: ExitCode.usage) }
-        let key = rest[0]
-        let map = loadAliases()
-        guard let uri = map[key] ?? map[key.lowercased()] else {
-            fail("alias '\(key)' not found", code: ExitCode.failed)
+        var wantURL = false
+        var wantShareURL = false
+        var key: String? = nil
+        for a in rest {
+            switch a {
+            case "--url": wantURL = true
+            case "--share-url", "--raw-url": wantShareURL = true
+            case "--uri": break
+            default:
+                if a.hasPrefix("-") { fail("unknown option '\(a)' for alias get", code: ExitCode.usage) }
+                if key == nil { key = a } else { fail("alias get takes one <name>", code: ExitCode.usage) }
+            }
         }
+        guard let k = key else { fail("alias get requires <name>", code: ExitCode.usage) }
+        let map = loadAliases()
+        guard let stored = map[k] ?? map[k.lowercased()] else {
+            fail("alias '\(k)' not found", code: ExitCode.failed)
+        }
+        let parsed = parseSpotifyTarget(stored, aliases: [:])
+        let uri = parsed?.uri ?? stored
+        let url = parsed?.canonicalURL ?? spotifyURItoHTTPS(uri)
         if jsonMode {
-            emit(.obj([
+            var fields: [(String, JSON)] = [
                 ("success", .bool(true)),
-                ("name", .str(key)),
+                ("name", .str(k)),
                 ("uri", .str(uri)),
-                ("url", spotifyURItoHTTPS(uri).map { .str($0) } ?? .null)
-            ]))
+                ("url", url.map { .str($0) } ?? .null)
+            ]
+            if let orig = parsed?.originalURL { fields.append(("share_url", .str(orig))) }
+            if let q = parsed?.query, !q.isEmpty {
+                fields.append(("query", .str(q)))
+                fields.append(("query_params", parsed!.queryParamsJSON))
+            }
+            emit(.obj(fields))
+        } else if wantShareURL {
+            say(parsed?.shareURL ?? url ?? uri)
+        } else if wantURL {
+            say(url ?? uri)
         } else {
             say(uri)
         }
 
     case "set", "add":
-        guard rest.count == 2 else { fail("alias set requires <name> <uri|url>", code: ExitCode.usage) }
-        let key = rest[0].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty, !key.hasPrefix("-") else { fail("invalid alias name '\(key)'", code: ExitCode.usage) }
-        guard let uri = normalizeSpotifyURI(rest[1], aliases: [:]) else {
-            fail("invalid Spotify URI or open.spotify.com URL: '\(rest[1])'", code: ExitCode.usage)
+        var stripQuery = false
+        var pos: [String] = []
+        for a in rest {
+            if a == "--strip-query" { stripQuery = true }
+            else if a.hasPrefix("-") { fail("unknown option '\(a)' for alias set", code: ExitCode.usage) }
+            else { pos.append(a) }
         }
+        guard pos.count == 2 else { fail("alias set requires <name> <uri|url>", code: ExitCode.usage) }
+        let key = pos[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !key.hasPrefix("-") else { fail("invalid alias name '\(key)'", code: ExitCode.usage) }
+        guard let parsed = parseSpotifyTarget(pos[1], aliases: [:]) else {
+            fail("invalid Spotify URI or open.spotify.com URL: '\(pos[1])'", code: ExitCode.usage)
+        }
+        // Preserve full share URL when query params (like ?s= / ?pt= collaborative playlist tokens) are present
+        let valueToStore: String = (!stripQuery && parsed.originalURL != nil) ? parsed.originalURL! : parsed.uri
         var map = loadAliases()
-        map[key] = uri
+        map[key] = valueToStore
         saveAliases(map)
         if jsonMode {
-            emit(.obj([
+            var fields: [(String, JSON)] = [
                 ("success", .bool(true)),
                 ("changed", .bool(true)),
                 ("name", .str(key)),
-                ("uri", .str(uri)),
-                ("url", spotifyURItoHTTPS(uri).map { .str($0) } ?? .null)
-            ]))
+                ("uri", .str(parsed.uri)),
+                ("url", parsed.canonicalURL.map { .str($0) } ?? .null)
+            ]
+            if !stripQuery, let orig = parsed.originalURL {
+                fields.append(("share_url", .str(orig)))
+                if let q = parsed.query, !q.isEmpty {
+                    fields.append(("query", .str(q)))
+                    fields.append(("query_params", parsed.queryParamsJSON))
+                }
+            }
+            emit(.obj(fields))
+        } else if !stripQuery, let q = parsed.query, !q.isEmpty {
+            say("Saved alias '\(key)' -> \(parsed.uri) (preserved share query ?\(q))")
         } else {
-            say("Saved alias '\(key)' -> \(uri)")
+            say("Saved alias '\(key)' -> \(parsed.uri)")
         }
 
     case "rm", "remove", "del", "delete":
@@ -2622,10 +2949,13 @@ Exit Codes:
 Examples:
   \(TOOL_NAME) status
   \(TOOL_NAME) status -f '{state_icon} {artist} - {name} [{position_fmt}/{duration_fmt}]'
-  \(TOOL_NAME) play "https://open.spotify.com/track/7IjFVDzHNxAAWoMwl2XRm5" --launch
-  \(TOOL_NAME) alias set focus spotify:playlist:3pCz4zMeSm7yIU7fslKih1 && \(TOOL_NAME) play focus
+  \(TOOL_NAME) track --copy artwork-hd
+  \(TOOL_NAME) play "open.spotify.com/track/7IjFVDzHNxAAWoMwl2XRm5?si=abc" --launch
+  \(TOOL_NAME) play 7IjFVDzHNxAAWoMwl2XRm5 in focus
+  \(TOOL_NAME) play "3 in focus"
+  \(TOOL_NAME) alias set collab "https://open.spotify.com/playlist/3pCz4zMeSm7yIU7fslKih1?s=token"
+  \(TOOL_NAME) alias get collab --share-url
   \(TOOL_NAME) seek +15
-  \(TOOL_NAME) seek 50%
   \(TOOL_NAME) volume 25 --fade 1.5
   \(TOOL_NAME) wait track-end && \(TOOL_NAME) pause   # stop after current song
   \(TOOL_NAME) watch -j --record-history
@@ -2675,9 +3005,9 @@ album artist, disc/track number, duration, URI, canonical open.spotify.com URL,
 artwork URL, played count, starred, popularity).
 
 Options:
-  -f, --format <tpl>      Custom output template (same tokens as 'status')
-  -c, --copy [field]      Copy to clipboard: url (default), uri, title, or artwork
-  --open [field]          Open in macOS default handler: url (default), uri, or artwork
+  -f, --format <tpl>      Custom output template (same tokens as 'status', plus {artwork_url_hd})
+  -c, --copy [field]      Copy to clipboard: url (default), uri, title, artwork, or artwork-hd
+  --open [field]          Open in macOS default handler: url (default), uri, artwork, or artwork-hd
   -j, --json              Output structured JSON
   -v, --verbose           Diagnostics on stderr
   -q, --quiet             Suppress stdout text
@@ -2685,28 +3015,39 @@ Options:
 Examples:
   \(TOOL_NAME) track
   \(TOOL_NAME) track --copy url
-  \(TOOL_NAME) track --open artwork
-  \(TOOL_NAME) track -j | jq -r '.track.artwork_url'
+  \(TOOL_NAME) track --open artwork-hd
+  \(TOOL_NAME) track -j | jq -r '.track.artwork_url_hd'
 """)
     case "play":
         print("""
 Usage: \(TOOL_NAME) play [uri|url|alias] [options]
+       \(TOOL_NAME) play <track|N> in <playlist|album|alias> [options]
+       \(TOOL_NAME) play "<track|N> in <playlist|album|alias>" [options]
 
 Resumes playback when called with no target, or plays any track, album,
-playlist, artist, episode, or show URI / open.spotify.com URL / saved alias.
+playlist, artist, episode, or show URI, open.spotify.com URL (with or without
+https:// and query params like ?si=/?s=/?pt=), <type>:<id> shorthand, or alias.
+
+Supports targeted context playback by track URI/URL/bare-22-char-ID OR by
+1-based track index (e.g. '3 in focus', 'track 3 in <album>', or '--index 3').
 
 Options:
-  --in, --context <uri>   Play the track inside a specific playlist/album URI, URL, or alias
+  --in, --context <uri>   Play the track or index inside a playlist/album URI, URL, or alias
+  -i, --index <N>         Play 1-based track #N inside the context (1..500)
+  --type <kind>           Interpret a bare 22-char Spotify ID as track|album|playlist|artist|episode|show
+  --keep-shuffle          Do not temporarily disable shuffle during --index stepping
   --launch                Launch Spotify.app in background if not currently running
   -t, --timeout <sec>     Read-back timeout in seconds (default: 4.0)
-  -n, --dry-run           Validate URI/alias and preview without sending Apple Events
+  -n, --dry-run           Validate URI/alias/index and preview without sending Apple Events
   -j, --json              Output transaction result as JSON
 
 Examples:
   \(TOOL_NAME) play
-  \(TOOL_NAME) play "https://open.spotify.com/track/7IjFVDzHNxAAWoMwl2XRm5?si=abc"
+  \(TOOL_NAME) play "open.spotify.com/playlist/3pCz4zMeSm7yIU7fslKih1?s=abc123"
+  \(TOOL_NAME) play 7IjFVDzHNxAAWoMwl2XRm5 in focus
+  \(TOOL_NAME) play "3 in focus"
+  \(TOOL_NAME) play focus --index 3 --dry-run -j
   \(TOOL_NAME) play spotify:track:7IjFVDzHNxAAWoMwl2XRm5 --in spotify:playlist:3pCz4zMeSm7yIU7fslKih1
-  \(TOOL_NAME) play focus --launch
 """)
     case "pause":
         print("""
@@ -2894,18 +3235,21 @@ Examples:
 Usage: \(TOOL_NAME) alias <list|get|set|rm> [args]
 
 Manages friendly shorthand names for Spotify URIs and open.spotify.com URLs
-in ~/.config/macos-gui/spotify_aliases.json.
+in ~/.config/macos-gui/spotify_aliases.json. When a URL contains query params
+(such as collaborative playlist ?s= or ?pt= invite tokens), the full share URL
+is preserved alongside the normalized spotify: URI unless --strip-query is passed.
 
 Subcommands:
-  list                    List all saved aliases
-  get <name>              Print URI for an alias
-  set <name> <uri|url>    Save or update an alias (auto-normalizes HTTPS URLs)
-  rm <name>               Delete an alias
+  list                                  List all saved aliases
+  get <name> [--uri|--url|--share-url]  Print URI, canonical URL, or preserved share URL
+  set <name> <uri|url> [--strip-query]  Save or update an alias (preserves query params)
+  rm <name>                             Delete an alias
 
 Examples:
-  \(TOOL_NAME) alias set focus "https://open.spotify.com/playlist/3pCz4zMeSm7yIU7fslKih1"
+  \(TOOL_NAME) alias set collab "https://open.spotify.com/playlist/3pCz4zMeSm7yIU7fslKih1?s=editToken"
+  \(TOOL_NAME) alias get collab --share-url
   \(TOOL_NAME) alias list -j
-  \(TOOL_NAME) play focus
+  \(TOOL_NAME) play collab
 """)
     case "history":
         print("""

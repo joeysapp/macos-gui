@@ -9,8 +9,8 @@ Native Swift CLI controlling local **Spotify.app** directly via single-round-tri
 | Command | Aliases | Does |
 | --- | --- | --- |
 | `status` | — | Live synchronized snapshot: state, progress bar, volume, shuffle/repeat, version, and current track (`--format <tpl>` supported) |
-| `track` | `now` | Full `Spotify.sdef` track metadata, canonical HTTPS URL, artwork URL, `--copy [url\|uri\|title\|artwork]`, `--open`, `--format` |
-| `play [uri\|url\|alias]` | — | Resume playback, or play any track/album/playlist/artist/episode/show URI, `open.spotify.com` URL, or saved alias (`--in <context>` or `"<uri> in <ctx>"`, `--launch`) |
+| `track` | `now` | Full `Spotify.sdef` track metadata, canonical HTTPS URL, `artwork_url` + upgraded `artwork_url_hd`, `--copy [url\|uri\|title\|artwork\|artwork-hd]`, `--open`, `--format` |
+| `play [uri\|url\|alias]` | — | Resume playback, play any URI/URL/alias (including schemeless `open.spotify.com/...` & `?s=`/`?pt=` params), play `<track-id\|uri> in <context>`, or jump to 1-based `<N> in <playlist\|album>` (`--in`, `--index`, `--launch`) |
 | `pause` | — | Pause playback with read-back verification (`changed:false` if already paused) |
 | `toggle` | `playpause` | Toggle play/pause and verify the new state (`--launch` optional) |
 | `state [playing\|paused\|toggle]` | — | Explicit 1:1 player state read/write (exact `"playing"` / `"paused"` contract for `controls.json` and automation hooks) |
@@ -22,7 +22,7 @@ Native Swift CLI controlling local **Spotify.app** directly via single-round-tri
 | `repeat [on\|off\|toggle]` | — | Read or set `repeating` (exits `3` Refused if `repeating_enabled` is `false` unless `--force`) |
 | `watch` | — | Zero-CPU live event stream via `com.spotify.client.PlaybackStateChanged` + app lifecycle notifications (`--initial`, `--format`, `--record-history`, NDJSON with `-j`) |
 | `wait <condition>` | — | Block via push notifications until `playing`, `paused`, `stopped`, `running`, `quit`, `track-change`, or `track-end` (`-t <dur>`, exit `4` on timeout) |
-| `alias <list\|get\|set\|rm>` | `aliases` | Save/resolve friendly shorthand URIs in `~/.config/macos-gui/spotify_aliases.json` (auto-normalizes `open.spotify.com` URLs) |
+| `alias <list\|get\|set\|rm>` | `aliases` | Save/resolve friendly shorthand URIs & URLs in `~/.config/macos-gui/spotify_aliases.json` (preserves `?s=`/`?pt=` share URLs via `get --share-url`) |
 | `history` | — | Local capped NDJSON ring log (max 500 entries) in `~/.local/state/macos-gui/spotify_history.ndjson` (`--limit`, `--record`, `--clear`) |
 | `launch` | `open` | Launch `Spotify.app` (`-g`/`--background`) and confirm Apple Event readiness |
 | `quit` | — | Cleanly quit `Spotify.app` (Standard Suite `quit`) and confirm process exit |
@@ -63,6 +63,12 @@ Every property and command in `/Applications/Spotify.app/Contents/Resources/Spot
 - **Volume ±1 rounding**: Setting Spotify's internal `sound volume` occasionally reads back ±1 integer off; read-back verification tolerates ±1 while always reporting the exact read-back integer.
 - **`pReE` sdef collision**: Spotify's `.sdef` assigns the same four-char code (`pReE`) to both `shuffling enabled` and `repeating enabled`, which can cause both to report `false` in some contexts — pass `--force` on `shuffle`/`repeat` to attempt anyway and rely on read-back confirmation.
 - **No accidental app launches**: Read-only commands (`status`, `track`, `seek`, `volume`, `shuffle`, `repeat`, `watch`) inspect `NSRunningApplication` for `com.spotify.client` first and never wake a closed Spotify.app.
+- **URL query parameter preservation (`?s=` / `?pt=` collaborative playlist links)**: `open.spotify.com/...`, `play.spotify.com/...` (with or without `https://`), and `spotify:...` targets with query strings (`?si=...`, `?s=...`, `?pt=...`) are parsed cleanly for AppleScript playback while preserving the original share URL in `share_url` / `query_params`. `alias set` preserves query-bearing URLs so collaborative playlist edit links (which silently degrade to view-only if `?s=`/`?pt=` is stripped) are retrievable anytime via `spotify-tool alias get <name> --share-url` (pass `--strip-query` to opt out).
+- **Targeted context playback (`<track-id> in <context>` & `1..N in <context>`)**: Works in both unquoted CLI (`spotify-tool play 7IjFVDzHNxAAWoMwl2XRm5 in focus`, `spotify-tool play 3 in focus`) and single-string voice/control calls (`"3 in focus"`, `"track 3 in focus"`, `"<track> in <playlist>"`). Because `Spotify.sdef` does not expose playlist track listings, index playback (`1..N`) temporarily disables shuffle (unless `--keep-shuffle`), starts the context at track 1, and steps `N - 1` times via read-back-verified `next track` hops, restoring shuffle afterward.
+- **High-res album artwork (`artwork_url_hd`) & music-video thumbnail gotcha**: Spotify desktop's `artwork url of current track` usually returns an `i.scdn.co/image/<prefix><hash>` URL where `ab67616d00004851` is 64×64, `ab67616d00001e02` is 300×300, and `ab67616d0000b273` is 640×640. `spotify-tool` exposes `track.artwork_url_hd` (and `--copy artwork-hd` / `--open artwork-hd` / `{artwork_url_hd}`) purely locally by upgrading known 64px/300px prefixes to `b273`. For tracks with an attached music video, Spotify desktop occasionally returns a low-res video frame URL directly instead of the album cover — in that case, fetch the album cover via Spotify's public, zero-auth oEmbed endpoint from your shell (keeping networking outside `spotify-tool`):
+  ```zsh
+  curl -s "https://open.spotify.com/oembed?url=$(spotify-tool track -f '{url}')" | jq -r '.thumbnail_url' | sed 's/ab67616d00001e02/ab67616d0000b273/'
+  ```
 - **Outside Local-IPC scope**: Repeat-one vs repeat-context, Spotify Connect device switching, queue mutation, and library search are not exposed in `Spotify.sdef` and intentionally remain out of scope (zero cloud APIs).
 
 ---
@@ -104,11 +110,15 @@ spotify-tool watch --initial -f '{state_icon} {artist} — {name} [{duration_fmt
 SLUG="$(spotify-tool track -f '{artist}_{name}' | tr ' /' '__')"
 screenshot-tool -a Spotify --no-shadow -o ~/Desktop/"spotify_${SLUG}.png" --force
 
-# 9. Download current album art via curl without baking networking into spotify-tool
-curl -sL "$(spotify-tool track -j | jq -r '.track.artwork_url')" -o /tmp/cover.jpg
+# 9. Download 640x640 HD album art (or use as desktop wallpaper with background-tool!)
+curl -sL "$(spotify-tool track -j | jq -r '.track.artwork_url_hd')" -o /tmp/cover.jpg
 
-# 10. Copy shareable link, scrub relatively, or keep a local listening log
-spotify-tool track --copy url
+# 10. Targeted track/index playback & collaborative playlist share URL preservation
+spotify-tool alias set collab "https://open.spotify.com/playlist/3pCz4zMeSm7yIU7fslKih1?s=editToken"
+spotify-tool alias get collab --share-url          # preserves ?s= edit permissions
+spotify-tool play 7IjFVDzHNxAAWoMwl2XRm5 in collab
+spotify-tool play "3 in collab"                    # also works via voice (spotify-play-uri)
+spotify-tool track --copy artwork-hd
 spotify-tool seek -15
 spotify-tool seek 50%
 spotify-tool watch --record-history -j >> ~/.local/state/macos-gui/spotify_events.ndjson
