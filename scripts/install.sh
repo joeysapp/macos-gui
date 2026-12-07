@@ -109,14 +109,26 @@ generate_build_info() {
         "$suite_ver" "$git_sha" "$git_dirty" "$build_utc" > "$BUILD_INFO_JSON"
 }
 
+REPO_GIT_DIRTY="false"
+if command -v git >/dev/null 2>&1 && git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if [[ -n "$(git -C "$REPO_DIR" status --porcelain 2>/dev/null)" ]]; then
+        REPO_GIT_DIRTY="true"
+    fi
+fi
+
 needs_build() {
     local src="$1"
     local bin="$2"
     local extra="${3:-}"
+    local link="$BIN_DIR/${bin:t}"
     if (( REBUILD )); then return 0; fi
     if [[ ! -x "$bin" || "$src" -nt "$bin" ]]; then return 0; fi
+    # Any newly added or unlinked tool always builds fresh during install.
+    if [[ ! -L "$link" || "$(readlink "$link" 2>/dev/null || true)" != "$bin" ]]; then return 0; fi
     if [[ -f "$REPO_DIR/VERSION" && "$REPO_DIR/VERSION" -nt "$bin" ]]; then return 0; fi
     if [[ -n "$extra" && -f "$extra" && "$extra" -nt "$bin" ]]; then return 0; fi
+    # Rebuild dirty test binaries (e.g. from check.sh) once the working tree is clean.
+    if [[ "$REPO_GIT_DIRTY" == "false" ]] && LC_ALL=C grep -qa '"dirty":true' "$bin" 2>/dev/null; then return 0; fi
     return 1
 }
 
