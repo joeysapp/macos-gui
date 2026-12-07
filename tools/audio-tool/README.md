@@ -3,7 +3,7 @@
 Swift + CoreAudio. Lists every audio device (including USB interfaces `say -a '?'` leaves out),
 shows and sets the default input/output/system output, reads and sets volume and mute, plays a
 file on any device and channel, records and meters any device's input channels, and watches for
-devices coming and going. Also installed as `audio`.
+devices coming and going.
 
 Every verb that changes something is a **read-back transaction**: read the state; if it already
 says what was asked, send nothing (`changed:false`); otherwise act, read back, and report `now`
@@ -232,4 +232,16 @@ audio-tool volume speakers 30
 audio-tool mute BuiltInMicrophoneDevice toggle --input
 audio-tool default output speakers
 audio-tool watch -j | while read -r ev; do echo "$ev" | jq -r .event; done
+```
+
+## Cross-Tool Symbiosis
+
+```zsh
+# 1. Smoothly duck Spotify while recording a voice take, then restore exact prior volume (spotify-tool + audio-tool)
+OLD_VOL="$(spotify-tool volume -j | jq -r '.player.volume')"
+spotify-tool volume 12 --fade 1s && audio-tool record --from scarlett -s 15 -o take.wav && spotify-tool volume "$OLD_VOL" --fade 1s
+
+# 2. Auto-pause Spotify whenever a Bluetooth audio output disconnects or changes (audio-tool watch + spotify-tool)
+audio-tool watch -j | jq -r --unbuffered 'select(.event=="removed") | .name' | \
+  while read -r _; do spotify-tool pause -q; done
 ```

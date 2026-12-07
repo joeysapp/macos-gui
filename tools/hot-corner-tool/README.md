@@ -67,3 +67,13 @@ On error:
 - **`notification-center` requires Accessibility**: Unlike the other three verbs, `notification-center` clicks the ControlCenter menu bar item via System Events and requires Accessibility permission for the calling terminal/app.
 - **Hidden gem — clean desktop screenshots**: Pair `hot-corner-tool desktop` with `screenshot-tool -s` (and call `hot-corner-tool desktop` again afterward) to capture your wallpaper/desktop icons cleanly without minimizing windows.
 - **Voice / Topic control**: Ships [`controls.json`](controls.json) with stable control names (`desktop`, `mission-control`, `app-windows`, `notification-center`) so `topic-get` voice lines work automatically.
+
+## Cross-Tool Symbiosis
+
+```zsh
+# 1. Capture a clean wallpaper/desktop screenshot without minimizing windows (hot-corner-tool + screenshot-tool)
+hot-corner-tool desktop -q && sleep 0.5 && screenshot-tool -s -o ~/Desktop/desk.png --force && hot-corner-tool desktop -q
+
+# 2. Focus an app first, then pop open App Exposé for all of its windows (window-tool + hot-corner-tool)
+window-tool raise Safari -q && hot-corner-tool app-windows -q
+```

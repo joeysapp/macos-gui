@@ -116,3 +116,14 @@ airplay-tool logs -f -j
 - **Fast status check via `display-tool`**: When no external/AirPlay display is online, `airplay-tool status` short-circuits in ~5 ms using `display-tool list -j` instead of paying the AppleScript ControlCenter traversal cost.
 - **Debugging mystery disconnects**: `airplay-tool logs --last 30m --grep "disconnect" -j` pulls `AirPlayXPCHelper` + `ControlCenter` Unified Log teardown reasons directly without wrestling with `log show` predicates.
 - **Piping into `jq`**: Every subcommand outputs clean JSON with `-j` (`airplay-tool list -j | jq -r '.[] | "\(.index): \(.name) (\(.target_id))"'`).
+
+## Cross-Tool Symbiosis
+
+```zsh
+# 1. Cinema mode: pause Spotify, connect TV as Extended Desktop (via display-tool), and send Safari there (spaces-tool)
+spotify-tool pause -q && airplay-tool start tv --mode extend && \
+  spaces-tool move Safari external --position maximize --raise
+
+# 2. Switch default audio output when AirPlay connects, then restore on disconnect
+airplay-tool start tv --mode extend && audio-tool default output "LG" -q 2>/dev/null || true
+```

@@ -96,4 +96,8 @@ screenshot-tool -w 151088 -n -c -j
 screenshot-tool -D all -d ~/Desktop/multi
 screenshot-tool -R 0,0,1280,720 -f jpg -p
 screenshot-tool -s --delay 3s --open
+
+# Symbiotic combos: raise & tile first (window-tool), or capture an external monitor by UUID (display-tool)
+window-tool tile --app current grid --limit 4 --gap 8 --raise && screenshot-tool -s -o ~/Desktop/grid.png --force
+screenshot-tool -D "$(display-tool list --external -j | jq -r '.[0].uuid')" -o ~/Desktop/ext.png --force
 ```

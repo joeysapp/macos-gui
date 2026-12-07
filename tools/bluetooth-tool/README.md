@@ -2,7 +2,6 @@
 
 Swift + IOBluetooth. Lists paired devices, connects/disconnects them, reads and sets controller
 power, waits for and watches connection changes, and reads the Bluetooth unified log.
-Also installed as `bluetooth`.
 
 Every verb that changes something is a **read-back transaction**: read the state; if it already
 says what was asked, send nothing (`changed:false`); otherwise act, read back, and report `now`
@@ -163,4 +162,15 @@ bluetooth-tool power toggle --force
 bluetooth-tool watch -j | while read -r ev; do echo "$ev" | jq -r .event; done
 bluetooth-tool logs --last 30m --grep disconnect
 bluetooth-tool logs -f -j
+```
+
+## Cross-Tool Symbiosis
+
+```zsh
+# 1. Auto-pause Spotify when Bluetooth headphones disconnect (bluetooth-tool watch + spotify-tool)
+bluetooth-tool watch -j | jq -r --unbuffered 'select(.event=="disconnected") | .device.name' | \
+  while read -r _; do spotify-tool pause -q; done
+
+# 2. Connect Bluetooth receiver and switch CoreAudio default output once baseband link settles (bluetooth-tool + audio-tool)
+bluetooth-tool connect receiver && audio-tool default output receiver
 ```

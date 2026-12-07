@@ -78,3 +78,17 @@ background-tool dynamic ~/Pictures/Timelapse/ --schedule time --apply -d 23C9D0D
 - **Hidden gem — zero-asset focus mode**: `background-tool color "#0d1117"` generates a matte solid-color wallpaper on the fly for distraction-free coding or clean screen recordings, then restore your dynamic HEIC afterward.
 - **Dynamic HEIC appearance pairs**: With just two images (`background-tool dynamic light.png dark.png --schedule appearance --apply`), macOS automatically switches your wallpaper when toggling Light/Dark mode without needing a cron job.
 - **Active Space scope**: macOS's `NSWorkspace.setDesktopImageURL` applies to the currently visible Space on each targeted display. Pair with `spaces-tool switch <N>` if you want distinct wallpapers per Space!
+
+## Cross-Tool Symbiosis
+
+```zsh
+# 1. Per-Space wallpaper assignment (spaces-tool + background-tool)
+spaces-tool switch 2 && background-tool set ~/Pictures/work.heic -q
+
+# 2. Auto-apply wallpaper whenever an external display plugs in (display-tool watch + background-tool)
+display-tool watch -j | jq -r --unbuffered 'select(.event=="display_added") | .display.uuid' | \
+  while read -r uuid; do background-tool set ~/Pictures/external.heic -d "$uuid" -q; done
+
+# 3. Set the currently playing Spotify HD album cover as your desktop backdrop (spotify-tool + background-tool)
+curl -sL "$(spotify-tool track -j | jq -r '.track.artwork_url_hd')" -o /tmp/cover.jpg && background-tool set /tmp/cover.jpg
+```

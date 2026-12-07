@@ -1,47 +1,143 @@
 # macos-gui
 
-Lightweight, native, scriptable CLI utilities bridging shell workflows and macOS's GUI layer (Spaces, displays, screenshots, wallpapers, AirPlay, CoreAudio, Bluetooth, workspace actions, and local Spotify playback).
+Lightweight, native, scriptable CLI utilities bridging shell workflows and macOS's GUI layer (Spaces, windows, displays, wallpapers, screenshots, workspace triggers, AirPlay, Bluetooth, CoreAudio, and local Spotify playback).
 
-Every tool is an independent, single-purpose executable adhering to a shared CLI contract — and intentionally engineered for **symbiotic cross-tool composition** via stable JSON/NDJSON schemas, exit codes, and `controls.json` manifests:
+Every tool is an independent, single-purpose executable adhering to a shared CLI contract — and intentionally engineered for **symbiotic cross-tool composition** via stable JSON/NDJSON schemas, shared wildcard/regex selectors, exit codes, and `controls.json` manifests:
 - **Universal flags**: `-h/--help` (global & per-subcommand), `-j/--json` (`jq`-ready single-line JSON / NDJSON streams), `-v/--verbose` (stderr diagnostics), `-q/--quiet`, and `-V/--version` (suite SemVer + commit + UTC build timestamp).
+- **Shared pattern & group matching**: `spaces-tool`, `window-tool`, and `display-tool` share identical wildcard (`*`, `?`), `all`/`--all`, regex (`re:<expr>`, `/<expr>/`, `--regex`), and `current` app selectors.
 - **Read-back transactions**: Mutating verbs read current state, act only when needed (`changed: false` otherwise), verify from the OS, and exit `4` if unconfirmed.
 - **Standard exit codes**: `0` ok, `1` failed, `2` usage/ambiguous, `3` refused (safety guard), `4` unconfirmed/timed out, `128+N` signal.
 - **Zsh completions**: Every tool ships a dynamic `_<tool>` completion installed to `~/.zsh/completions`.
 
+---
+
 ## Tools
 
-- [`spaces-tool`](tools/spaces-tool/README.md): List displays/Spaces/windows (including inactive Spaces), switch Spaces, move windows across displays, open apps in a chosen Space, and watch Space changes — SIP-safe.
-- [`screenshot-tool`](tools/screenshot-tool/README.md): Target apps, windows, displays (`all`), Spaces, or regions with filename templating, burst/timelapse capture, stdout piping (`-o -`), clipboard export, and hang-guarded window capture.
-- [`display-tool`](tools/display-tool/README.md): Instant CoreGraphics display inspection (IDs, UUIDs, resolutions), mirror/extend/toggle transactions, and resolution/refresh-rate switching.
-- [`airplay-tool`](tools/airplay-tool/README.md): Fast concurrent Bonjour discovery, smart AirPlay screen mirroring toggle, auto-reconnect watchdog, state waiter, Unified Log viewer, and `display-tool` mode integration.
-- [`audio-tool`](tools/audio-tool/README.md): CoreAudio device listing (incl. USB interfaces), default/volume/mute read-back transactions, direct IOProc playback, crash-safe WAV recording, dBFS metering, and device watching.
-- [`bluetooth-tool`](tools/bluetooth-tool/README.md): IOBluetooth device listing, keyboard-guarded power control, connect/disconnect/toggle read-back transactions, wait/watch streams, and Unified Log queries.
+### Workspace, Windows & Visuals
+
+Symbiotic controls for macOS Spaces, window geometry/focus, multi-display arrangement, wallpapers, captures, and Dock workspace actions:
+
+- [`spaces-tool`](tools/spaces-tool/README.md): List displays/Spaces/windows (including inactive Spaces), switch Spaces (`1..N`, `next`, `prev`, `back`), move single or batch windows across displays or Spaces (`--app current`, `--from-space`, `*`/`all`, regex, `--follow`), open apps in a chosen Space, and stream Space changes — SIP-safe.
+- [`window-tool`](tools/window-tool/README.md): Per-window & per-application Accessibility levers (`running`, `list`, `front`, `raise`, `focus`, `minimize`, `unminimize`, `close`, `hide`, `unhide`, `quit`, `resize`, `tile`, `watch`) with dynamic multi-window layouts (`grid`, `grid:RxC`, `columns`, `tri-column`, `rows`, `main-left`), ordered repeatable `--app`/`--window` selectors, `--limit`, `--keep-focus`, and safety guards.
+- [`display-tool`](tools/display-tool/README.md): Instant CoreGraphics display inspection (IDs, persistent UUIDs, logical/pixel dimensions, HiDPI scale, `frame`/`visible_frame`), mirror/extend/toggle transactions (incl. batch `all`), resolution/refresh-rate switching (`WxH@Hz`, `--hidpi`/`--lodpi`), and zero-CPU `watch` hot-plug events.
 - [`background-tool`](tools/background-tool/README.md): Display-UUID-targeted wallpapers, solid colors, rotation, and dynamic HEIC wallpaper generation (`solar`, `time`, `appearance`).
+- [`screenshot-tool`](tools/screenshot-tool/README.md): Target apps, windows, displays (`all`), Spaces (`--return`), or regions with filename templating, burst/timelapse capture, stdout piping (`-o -`), clipboard export, and hang-guarded window capture.
 - [`hot-corner-tool`](tools/hot-corner-tool/README.md): Stateless Dock triggers for Show Desktop, Mission Control, Application Windows (App Exposé), and Notification Center.
-- [`spotify-tool`](tools/spotify-tool/README.md): Local Apple Events Spotify controller with full `Spotify.sdef` coverage, zero-CPU `DistributedNotificationCenter` `watch`/`wait`, URL↔URI normalization, aliases, smooth `--fade` volume ducking, and complete `controls.json`.
-- [`window-tool`](tools/window-tool/README.md): Per-window & per-application Accessibility levers (`running`, `list`, `front`, `raise`, `focus`, `minimize`, `unminimize`, `close`, `hide`, `unhide`, `quit`, `resize`, `tile`, `watch`) with read-back transactions and safety guards.
 
-### Design Specs & Incubating
+### Audio, Wireless & Media
 
-- [`application-tools`](tools/application-tools/README.md): Archived window-focus shell prototype (`raise-target.sh`); graduated to [`window-tool`](tools/window-tool/README.md).
+Wireless screen/audio routing, CoreAudio hardware I/O, and local media playback *(composes closely with `display-tool`)*:
+
+- [`airplay-tool`](tools/airplay-tool/README.md): Fast concurrent Bonjour discovery, smart AirPlay screen mirroring toggle, auto-reconnect watchdog, state waiter, Unified Log viewer, and `display-tool` mirror/extend integration.
+- [`bluetooth-tool`](tools/bluetooth-tool/README.md): IOBluetooth device listing, keyboard-guarded power control, connect/disconnect/toggle read-back transactions, wait/watch streams, and Unified Log queries.
+- [`audio-tool`](tools/audio-tool/README.md): CoreAudio device listing (incl. USB interfaces), default/volume/mute read-back transactions, direct IOProc playback, crash-safe WAV recording, dBFS metering, and device watching.
+- [`spotify-tool`](tools/spotify-tool/README.md): Local Apple Events Spotify controller with full `Spotify.sdef` coverage, zero-CPU `DistributedNotificationCenter` `watch`/`wait`, URL↔URI normalization (preserving collaborative `?s=`/`?pt=` share params), `<track-id|1..N> in <playlist|album>` targeted playback, HD artwork URLs, smooth `--fade` volume ducking, and complete `controls.json`.
+
+### Partials, Archive & Roadmap
+
+- [`application-tools`](tools/application-tools/README.md): Post-graduation roadmap for macOS app-layer tooling (`defaults-tool`, Launch Services default handlers, TCC diagnostics); runtime window levers graduated to [`window-tool`](tools/window-tool/README.md).
 - [`automation-tool`](tools/automation-tool/README.md): Archived Python OCR/Quartz prototypes and decomposition notes (`ocr-tool` / `input-tool`).
+- [`osascript-tools`](tools/osascript-tools/README.md): Archived Spotify AppleScript reference (`Spotify-sdef-tool.osascript`); graduated to [`spotify-tool`](tools/spotify-tool/README.md).
 
-## Cross-Tool Symbiosis
+---
 
-Tools stay modular and single-purpose while composing cleanly over JSON/NDJSON pipelines:
+## Symbiotic One-Liners & Multi-Tool Workflows
+
+Each utility stays small and single-purpose while composing into high-leverage pipelines (many drop straight into `~/.zshrc` aliases or keybindings):
+
+### Workspace & Window Choreography
 
 ```zsh
-# Auto-pause Spotify when Bluetooth headphones disconnect
-bluetooth-tool watch -j | jq -r --unbuffered 'select(.event=="disconnected") | .device.name' | while read _; do spotify-tool pause -q; done
+# 1. Move all windows of the currently focused app to Space 3, follow, and keep the focused window focused
+WID="$(window-tool front -j | jq -r '.window.wid')" && \
+  spaces-tool move --app current --space 3 --follow && \
+  window-tool focus "$WID"
 
-# Smoothly duck Spotify while recording with audio-tool, then restore
-OLD_VOL="$(spotify-tool volume -j | jq -r '.player.volume')"
-spotify-tool volume 12 --fade 1s && audio-tool record -d 15 -o take.wav && spotify-tool volume "$OLD_VOL" --fade 1s
+# 2. Same — AND arrange its first 4 windows in a 2x2 grid with focus respected
+WID="$(window-tool front -j | jq -r '.window.wid')" && \
+  spaces-tool move --app current --space 3 --follow && \
+  window-tool focus "$WID" && \
+  window-tool tile --app current grid --limit 4 --gap 8 --raise --keep-focus
 
-# Jump to Spotify's Space or capture a window across Spaces and return
-spaces-tool switch "$(spaces-tool windows --app Spotify -j | jq -r '.windows[0].space_index')"
-screenshot-tool -S 3 --return -d ~/Shots --template 'space{space}_{datetime}' -j
+# 3. Same — OR display its first 3 windows in a tri-column view with focus respected
+WID="$(window-tool front -j | jq -r '.window.wid')" && \
+  spaces-tool move --app current --space 3 --follow && \
+  window-tool focus "$WID" && \
+  window-tool tile --app current tri-column --limit 3 --gap 8 --raise --keep-focus
+
+# 4. Switch to Space 3, vacate Space 1 into Space 3, and dynamically tile ordered multi-selections (defaults to auto-grid)
+spaces-tool switch 3 && spaces-tool move --from-space 1 --space 3 && \
+  window-tool tile --app Safari --app Firefox --window 123 --gap 0
+
+# 5. Gather EVERY desktop window across all Spaces onto the current Space and arrange in a balanced grid
+spaces-tool move "*" --space current && window-tool tile --all grid --gap 8 --raise --keep-focus
+
+# 6. Focus-first master/stack coding layout on current Space, or bounce between two Spaces like `cd -`
+window-tool tile --all main-left --focused-first --gap 8 --raise --keep-focus
+spaces-tool switch back
 ```
+
+### Displays, Wallpapers & Captures
+
+```zsh
+# 7. Monitor hot-plug daemon: auto-extend new displays, apply UUID-pinned wallpaper, and route audio
+display-tool watch -j | jq -r --unbuffered 'select(.event=="display_added") | .display.uuid' | \
+  while read -r uuid; do
+    display-tool extend "$uuid" -q
+    background-tool set ~/Pictures/desk.heic -d "$uuid" -q
+    audio-tool default output "Scarlett" -q 2>/dev/null || true
+  done
+
+# 8. Distraction-free screenshot / demo prep: hide chat apps, switch to clean matte backdrop, capture, restore
+window-tool hide "/Slack|Discord|Messages|Mail/"
+background-tool color "#0d1117" -q
+screenshot-tool -S 3 --return -d ~/Shots --template 'space{space}_{datetime}' -j
+window-tool unhide all
+
+# 9. Clean desktop/wallpaper capture without minimizing windows (hot-corner-tool + screenshot-tool)
+hot-corner-tool desktop -q && sleep 0.5 && screenshot-tool -s -o ~/Desktop/clean_desk.png --force && hot-corner-tool desktop -q
+```
+
+### Audio, Wireless & Media
+
+```zsh
+# 10. Auto-pause Spotify when Bluetooth headphones disconnect (bluetooth-tool + spotify-tool)
+bluetooth-tool watch -j | jq -r --unbuffered 'select(.event=="disconnected") | .device.name' | \
+  while read -r _; do spotify-tool pause -q; done
+
+# 11. Auto-pause Spotify whenever Zoom or FaceTime launches (window-tool watch + spotify-tool)
+window-tool watch -j | jq -r --unbuffered 'select(.event=="app_launched" and (.app=="zoom.us" or .app=="FaceTime")) | .app' | \
+  while read -r _; do spotify-tool pause -q; done
+
+# 12. Smoothly duck Spotify while recording with audio-tool, then restore exact prior volume
+OLD_VOL="$(spotify-tool volume -j | jq -r '.player.volume')"
+spotify-tool volume 12 --fade 1s && audio-tool record --from "MacBook" -s 15 -o take.wav && spotify-tool volume "$OLD_VOL" --fade 1s
+
+# 13. Cinema / AirPlay mode: pause music, connect TV in extended mode, throw Safari fullscreen onto external display
+spotify-tool pause -q && airplay-tool start tv --mode extend && \
+  spaces-tool move Safari external --position maximize --raise
+
+# 14. Jump to Spotify's Space, play track #3 of a saved playlist, or set current HD album cover as wallpaper
+spaces-tool switch "$(spaces-tool windows --app Spotify -j | jq -r '.windows[0].space_index')"
+spotify-tool play "3 in focus"
+curl -sL "$(spotify-tool track -j | jq -r '.track.artwork_url_hd')" -o /tmp/cover.jpg && background-tool set /tmp/cover.jpg
+```
+
+### Zsh Helper Functions (Drop into `~/.zshrc`)
+
+```zsh
+# Move current app's windows to Space $1, follow, keep focus, and optionally tile ($2: grid|tri-column|columns, $3: limit)
+app-to-space() {
+  local sp="$1" layout="${2:-}" lim="${3:-4}"
+  local wid="$(window-tool front -j | jq -r '.window.wid')"
+  spaces-tool move --app current --space "$sp" --follow || return
+  [[ -n "$wid" && "$wid" != "null" ]] && window-tool focus "$wid" -q
+  [[ -n "$layout" ]] && window-tool tile --app current "$layout" --limit "$lim" --gap 8 --raise --keep-focus
+}
+# Usage: app-to-space 3 | app-to-space 3 grid 4 | app-to-space 3 tri-column 3
+```
+
+---
 
 ## Installation
 
@@ -71,12 +167,12 @@ autoload -Uz compinit && compinit
 - **Regression suites**: Run any tool's contract tests directly:
   ```zsh
   ./tools/spaces-tool/check.sh
-  ./tools/screenshot-tool/check.sh
+  ./tools/window-tool/check.sh
   ./tools/display-tool/check.sh
+  ./tools/background-tool/check.sh
+  ./tools/screenshot-tool/check.sh
+  ./tools/hot-corner-tool/check.sh
   ./tools/airplay-tool/check.sh
   ./tools/audio-tool/check.sh
-  ./tools/background-tool/check.sh
-  ./tools/hot-corner-tool/check.sh
   ./tools/spotify-tool/check.sh
-  ./tools/window-tool/check.sh
   ```
