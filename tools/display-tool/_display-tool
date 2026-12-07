@@ -6,7 +6,13 @@
 _display-tool_displays() {
     local tool=${commands[display-tool]}
     local -a items
-    items=('main:Primary display')
+    items=(
+        'main:Primary display'
+        'secondary:First non-main display'
+        'external:External / AirPlay display'
+        'builtin:Built-in display'
+        'all:All online displays (batch)'
+    )
     if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
         local json line
         json=$("$tool" list -j 2>/dev/null)
@@ -18,7 +24,8 @@ try:
     for d in json.loads(sys.stdin.read()):
         name = d.get("name", "").replace(":", "\\:")
         res = f"{d.get(\"logicalWidth\",0)}x{d.get(\"logicalHeight\",0)}"
-        print(f"{d[\"index\"]}:{name} ({res})")
+        hi = " HiDPI" if d.get("hidpi") else ""
+        print(f"{d[\"index\"]}:{name} ({res}{hi})")
         if d.get("uuid"):
             print(f"{d[\"uuid\"]}:{name} (UUID)")
 except Exception:
@@ -36,20 +43,21 @@ _display-tool() {
 
     local -a subcmds
     subcmds=(
-        'list:List all online displays, IDs, UUIDs, resolutions, and modes'
+        'list:List online displays, UUIDs, frames, HiDPI scale, and mirror state'
         'status:Alias for list'
-        'mirror:Mirror secondary/AirPlay display to master display'
-        'extend:Set secondary display to extended desktop (unmirror)'
+        'mirror:Mirror secondary/AirPlay display(s) to master display'
+        'extend:Set target display(s) to extended desktop (unmirror)'
         'toggle:Toggle display between mirrored and extended'
-        'resolutions:List supported resolutions and refresh rates for a display'
-        'resolution:Set display resolution and refresh rate (e.g. 1920x1080 60)'
+        'resolutions:List supported resolutions, HiDPI scale, and refresh rates'
+        'resolution:Set display resolution and refresh rate (e.g. 2560x1440@60)'
+        'watch:Stream live display plug/unplug/mirror/mode events (NDJSON with -j)'
         'version:Show tool and suite version provenance'
         'help:Show help for a command'
     )
 
     local -a global_opts tx_opts
     global_opts=(
-        '(-j --json)'{-j,--json}'[Machine-readable JSON on stdout]'
+        '(-j --json)'{-j,--json}'[Machine-readable JSON on stdout (NDJSON for watch)]'
         '(-v --verbose)'{-v,--verbose}'[Emit diagnostics to stderr]'
         '(-q --quiet)'{-q,--quiet}'[Suppress non-essential stdout output]'
         '(-h --help)'{-h,--help}'[Show help]'
@@ -72,26 +80,50 @@ _display-tool() {
         args)
             case $words[1] in
                 list|status)
-                    _arguments $global_opts && ret=0
+                    _arguments $global_opts \
+                        '--builtin[Only built-in displays]' \
+                        '--external[Only external / AirPlay displays]' \
+                        '--mirrored[Only mirrored displays]' \
+                        '--regex[Treat pattern as regular expression]' \
+                        '1::display pattern:_display-tool_displays' && ret=0
                     ;;
                 mirror)
                     _arguments $global_opts $tx_opts \
+                        '--all[Mirror all non-master displays onto master]' \
+                        '--regex[Treat target pattern as regular expression]' \
                         '1::target display:_display-tool_displays' \
                         '2::master display:_display-tool_displays' && ret=0
                     ;;
-                extend|unmirror|toggle|toggle-mirror)
+                extend|unmirror)
                     _arguments $global_opts $tx_opts \
+                        '--all[Unmirror all mirrored displays]' \
+                        '--regex[Treat target pattern as regular expression]' \
+                        '1::target display:_display-tool_displays' && ret=0
+                    ;;
+                toggle|toggle-mirror)
+                    _arguments $global_opts $tx_opts \
+                        '--regex[Treat target pattern as regular expression]' \
                         '1::target display:_display-tool_displays' && ret=0
                     ;;
                 resolutions|modes)
                     _arguments $global_opts \
+                        '--hidpi[Only HiDPI / Retina scaled modes]' \
+                        '--current[Only the currently active mode]' \
+                        '--regex[Treat target pattern as regular expression]' \
                         '1::target display:_display-tool_displays' && ret=0
                     ;;
                 resolution|mode|res)
                     _arguments $global_opts $tx_opts \
+                        '--hidpi[Require a HiDPI / Retina scaled mode]' \
+                        '--lodpi[Require a non-HiDPI (1x) mode]' \
+                        '--regex[Treat target pattern as regular expression]' \
                         '1::display or WxH:_display-tool_displays' \
-                        '2::resolution (WxH):(1920x1080 2560x1440 3840x2160)' \
+                        '2::resolution (WxH or WxH@Hz):(1920x1080 1920x1080@60 2560x1440 2560x1440@60 3840x2160@60)' \
                         '3::refresh rate (Hz):(60 120 144)' && ret=0
+                    ;;
+                watch)
+                    _arguments $global_opts \
+                        '--initial[Emit current display snapshot on startup]' && ret=0
                     ;;
                 help)
                     _describe -t commands 'command' subcmds && ret=0

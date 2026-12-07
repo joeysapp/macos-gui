@@ -17,6 +17,14 @@
       "says": "toggle the secondary display between mirror and extend",
       "phrases": ["toggle display", "toggle mirror"],
       "do": ["toggle", "-j"]
+    },
+    {
+      "name": "display-list",
+      "says": "connected displays with resolution, HiDPI scale, mirror mode, and UUID",
+      "phrases": ["list displays", "connected displays", "display status"],
+      "get": ["list", "-j"],
+      "read": "*",
+      "show": "[{index}] {name} {logicalWidth}x{logicalHeight} ({uuid})"
     }
   ]
 }
