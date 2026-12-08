@@ -1,0 +1,1425 @@
+#!/usr/bin/env python3
+"""
+app-to-space - Stateful multi-tool macOS workspace choreography CLI.
+
+Composes `spaces-tool` and `window-tool` to move one or more applications'
+windows (or piped window selections) to a target Space, optionally follow,
+preserve focus on the active window, dynamically tile the moved windows, and
+record an undo snapshot in XDG state so `app-to-space --undo` can revert
+Spaces, window bounds, and focus cleanly.
+"""
+
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TOOL_NAME = "app-to-space"
+VERSION = "0.1.0"
+COMPOSES = ["spaces-tool", "window-tool"]
+SUMMARY = "Move app/piped windows to a Space, follow, keep focus, optionally tile, and undo"
+
+MAX_HISTORY = 25
+
+SINGLE_PRESETS = {
+    "left", "right", "top", "bottom",
+    "maximize", "max", "full", "center",
+    "top-left", "tl", "top-right", "tr",
+    "bottom-left", "bl", "bottom-right", "br",
+    "left-third", "center-third", "right-third",
+    "left-two-thirds", "right-two-thirds",
+}
+
+DYNAMIC_LAYOUTS = {
+    "grid", "columns", "cols", "tri-column", "3col", "thirds",
+    "rows", "main-left", "main-right",
+}
+
+
+class ExitCode:
+    OK = 0
+    FAILED = 1
+    USAGE = 2
+    REFUSED = 3
+    UNCONFIRMED = 4
+
+
+def handle_signal(signum, _frame):
+    sys.exit(128 + signum)
+
+
+signal.signal(signal.SIGINT, handle_signal)
+signal.signal(signal.SIGTERM, handle_signal)
+
+
+# MARK: - Paths & Provenance
+
+def repo_root():
+    # workflows/app-to-space/app-to-space -> repo root
+    return Path(__file__).resolve().parents[2]
+
+
+def state_dir():
+    xdg = os.environ.get("XDG_STATE_HOME")
+    return Path(xdg) / "macos-gui" if xdg else Path.home() / ".local" / "state" / "macos-gui"
+
+
+def state_file():
+    return state_dir() / "app_to_space_state.json"
+
+
+def iso_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def suite_provenance():
+    root = repo_root()
+    suite_ver = "0.0.0-dev"
+    ver_file = root / "VERSION"
+    if ver_file.is_file():
+        suite_ver = ver_file.read_text(encoding="utf-8").strip() or suite_ver
+
+    commit = "unknown"
+    dirty = False
+    if shutil.which("git"):
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=2,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                commit = r.stdout.strip()
+            s = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain"],
+                capture_output=True, text=True, timeout=2,
+            )
+            if s.returncode == 0 and s.stdout.strip():
+                dirty = True
+        except Exception:
+            pass
+
+    return {
+        "name": TOOL_NAME,
+        "version": VERSION,
+        "kind": "workflow",
+        "suite": "macos-gui",
+        "suite_version": suite_ver,
+        "commit": commit,
+        "dirty": dirty,
+        "composes": COMPOSES,
+        "summary": SUMMARY,
+    }
+
+
+def resolve_tool(name):
+    env_key = "MACOS_GUI_" + name.upper().replace("-", "_")
+    override = os.environ.get(env_key)
+    if override:
+        return override
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = repo_root() / "tools" / name / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+# MARK: - Output & Logging
+
+def die(msg, code=ExitCode.FAILED, as_json=False, extra=None):
+    if as_json:
+        payload = {"success": False, "code": code, "error": str(msg)}
+        if extra:
+            payload.update(extra)
+        print(json.dumps(payload, separators=(",", ":")), flush=True)
+    else:
+        sys.stderr.write(f"error: {msg}\n")
+    sys.exit(code)
+
+
+def vlog(verbose, msg):
+    if verbose:
+        sys.stderr.write(f"[{TOOL_NAME}] {msg}\n")
+
+
+def emit_json(obj):
+    print(json.dumps(obj, separators=(",", ":")), flush=True)
+
+
+# MARK: - Validation & Parsing Helpers
+
+def is_valid_layout(val):
+    if not val:
+        return False
+    low = val.lower()
+    if low in SINGLE_PRESETS or low in DYNAMIC_LAYOUTS:
+        return True
+    if re.match(r"^grid:[1-9][0-9]*x[1-9][0-9]*$", low):
+        return True
+    if re.match(r"^(cols|columns|rows):[1-9][0-9]*$", low):
+        return True
+    return False
+
+
+def split_app_selectors(raw, force_regex=False):
+    """Split comma-separated app patterns while leaving regexes intact."""
+    s = raw.strip()
+    if not s:
+        return []
+    if force_regex or s.startswith("re:") or (len(s) >= 2 and s.startswith("/") and s.endswith("/")):
+        return [s]
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    return parts
+
+
+def parse_stdin_targets(text):
+    """
+    Accepts:
+      - spaces-tool windows -j / window-tool list -j ({"windows": [{"wid": ...}]})
+      - spaces-tool list -j ({"displays": [{"spaces": [{"windows": [...]}]}]})
+      - spaces-tool current -j / window-tool front -j
+      - JSON array of wids or window dicts
+      - NDJSON lines of window/event objects
+      - Plain text lines: integer wid OR app name (blank/# ignored)
+    Returns (wids: list[int], apps: list[str]).
+    """
+    wids = []
+    apps = []
+    seen_wids = set()
+    seen_apps = set()
+
+    def add_wid(w):
+        try:
+            wi = int(w)
+        except (TypeError, ValueError):
+            return
+        if wi > 0 and wi not in seen_wids:
+            seen_wids.add(wi)
+            wids.append(wi)
+
+    def add_app(a):
+        s = str(a).strip()
+        if s and s not in seen_apps:
+            seen_apps.add(s)
+            apps.append(s)
+
+    def extract_obj(obj):
+        if isinstance(obj, int):
+            add_wid(obj)
+        elif isinstance(obj, str):
+            if obj.strip().isdigit():
+                add_wid(obj.strip())
+            else:
+                add_app(obj)
+        elif isinstance(obj, list):
+            for item in obj:
+                extract_obj(item)
+        elif isinstance(obj, dict):
+            if "windows" in obj and isinstance(obj["windows"], list):
+                for w in obj["windows"]:
+                    extract_obj(w)
+            elif "displays" in obj and isinstance(obj["displays"], list):
+                for d in obj["displays"]:
+                    for sp in d.get("spaces", []) if isinstance(d, dict) else []:
+                        for w in sp.get("windows", []) if isinstance(sp, dict) else []:
+                            extract_obj(w)
+            elif "moved" in obj or "unchanged" in obj:
+                for k in ("moved", "unchanged"):
+                    for item in obj.get(k, []) or []:
+                        extract_obj(item)
+            elif "window" in obj and isinstance(obj["window"], dict):
+                extract_obj(obj["window"])
+            elif "frontmost_window" in obj and isinstance(obj["frontmost_window"], dict):
+                extract_obj(obj["frontmost_window"])
+            elif "wid" in obj:
+                add_wid(obj["wid"])
+            elif "app" in obj and isinstance(obj["app"], str):
+                add_app(obj["app"])
+            elif "app" in obj and isinstance(obj["app"], dict) and "name" in obj["app"]:
+                add_app(obj["app"]["name"])
+
+    stripped = text.strip()
+    if not stripped:
+        return wids, apps
+
+    # Attempt whole-document JSON first
+    try:
+        parsed = json.loads(stripped)
+        extract_obj(parsed)
+        return wids, apps
+    except json.JSONDecodeError:
+        pass
+
+    # Fallback: line-by-line NDJSON or plain lines
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("{") or line.startswith("["):
+            try:
+                extract_obj(json.loads(line))
+                continue
+            except json.JSONDecodeError:
+                pass
+        if line.isdigit():
+            add_wid(line)
+        else:
+            for part in split_app_selectors(line):
+                add_app(part)
+
+    return wids, apps
+
+
+# MARK: - Subprocess Runner
+
+def run_tool_json(binary, args, verbose=False, timeout_sec=15.0):
+    cmd = [binary] + args
+    t0 = time.monotonic()
+    vlog(verbose, "exec: " + " ".join(cmd))
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except FileNotFoundError:
+        return ExitCode.FAILED, None, f"executable not found: {binary}"
+    except subprocess.TimeoutExpired:
+        return ExitCode.UNCONFIRMED, None, f"timed out running {os.path.basename(binary)}"
+
+    ms = int((time.monotonic() - t0) * 1000)
+    vlog(verbose, f"exit={proc.returncode} ({ms}ms)")
+    if verbose and proc.stderr.strip():
+        for line in proc.stderr.strip().splitlines():
+            vlog(verbose, f"  stderr: {line}")
+
+    data = None
+    out = proc.stdout.strip()
+    if out:
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            # Handle multi-line stdout by taking last JSON line if present
+            for line in reversed(out.splitlines()):
+                try:
+                    data = json.loads(line)
+                    break
+                except json.JSONDecodeError:
+                    continue
+
+    err_msg = ""
+    if isinstance(data, dict) and data.get("error"):
+        err_msg = str(data["error"])
+    elif proc.stderr.strip():
+        err_msg = proc.stderr.strip().splitlines()[-1]
+    elif proc.returncode != 0:
+        err_msg = f"{os.path.basename(binary)} exited with code {proc.returncode}"
+
+    return proc.returncode, data, err_msg
+
+
+# MARK: - State Persistence
+
+def load_state():
+    sf = state_file()
+    if not sf.is_file():
+        return {"version": 1, "transactions": []}
+    try:
+        data = json.loads(sf.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("transactions"), list):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "transactions": []}
+
+
+def save_state(state):
+    sd = state_dir()
+    sd.mkdir(parents=True, exist_ok=True)
+    sf = state_file()
+    tmp = sd / f".app_to_space_state.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, sf)
+
+
+def record_transaction(tx):
+    st = load_state()
+    txs = st.get("transactions", [])
+    txs.append(tx)
+    if len(txs) > MAX_HISTORY:
+        txs = txs[-MAX_HISTORY:]
+    st["transactions"] = txs
+    save_state(st)
+
+
+# MARK: - Help Text
+
+def print_global_help():
+    print(f"""{TOOL_NAME} - stateful multi-tool macOS Space & window choreography workflow
+
+Composes `spaces-tool` and `window-tool` into an atomic, undoable workflow:
+moves an app's windows (or multiple apps / piped window IDs) to a target Space,
+follows to that Space, preserves focus on your active window, and optionally
+tiles the moved windows in a dynamic layout — saving a snapshot for `--undo`.
+
+Usage:
+  {TOOL_NAME} <space> [layout] [options]
+  {TOOL_NAME} move <space> [layout] [options]
+  {TOOL_NAME} undo [--id <tx_id>] [--no-follow] [--no-bounds] [options]
+  {TOOL_NAME} history [--limit <N>] [--clear] [options]
+  {TOOL_NAME} help [command]
+  {TOOL_NAME} version
+
+Commands:
+  move       Move targeted windows to <space>, follow, keep focus, and optionally tile (default)
+  undo       Revert the last (or --id) transaction: Spaces, pre-tile bounds, and focus
+  history    List or clear saved undo transactions in XDG state
+  version    Show workflow and suite version provenance
+  help       Show global or per-command help
+
+Target Selectors (defaults to `--app current` when none given and stdin is a TTY):
+  -a, --app <pat[,pat...]>  App name/glob/regex or 'current' (repeatable & comma-separated)
+  -w, --window <wid|pat>    Specific CGWindowID, 'front', or pattern (repeatable)
+  --from-space <space>      Select all eligible windows currently on <space>
+  --all                     Select all eligible desktop windows
+  --title <pattern>         Narrow match by window title (string, glob, or regex)
+  --regex                   Treat selector patterns as regular expressions
+  --stdin / --no-stdin      Force or disable reading JSON/wid/app targets from stdin
+
+Layout & Movement Options:
+  -l, --tile, --layout <L>  Tile moved windows: grid, grid:RxC, columns, cols:N, tri-column,
+                            rows, rows:N, main-left, main-right, maximize, left, right, ...
+  --limit, --max <N>        Cap number of windows passed to `window-tool tile`
+  --gap <points>            Outer & split tiling gap in points (default: 8)
+  --focused-first           Place focused window in slot 0 when tiling
+  --no-raise                Do not raise windows when tiling
+  --follow / --no-follow    Switch to destination Space after moving (default: --follow)
+  --keep-focus / --no-focus Preserve focus on active window when moved (default: --keep-focus)
+  -d, --display <target>    Target display for tiling/switching
+  -t, --timeout <sec>       Read-back timeout per underlying call (default: 3.0)
+  --undo                    Shorthand for `{TOOL_NAME} undo`
+  --no-record               Do not save an undo snapshot to state
+
+Global Options:
+  -n, --dry-run             Preview targets, move, and tile plan without changing state
+  -j, --json                Single-line machine-readable JSON on stdout
+  -v, --verbose             Log underlying tool invocations and timings to stderr
+  -q, --quiet               Suppress non-essential stdout text
+  -V, --version             Show tool and suite version provenance
+  -h, --help                Show help (use `<command> --help` for subcommand details)
+
+Exit Codes:
+  0  Success / verified
+  1  Failed (no matching windows, missing tool/permission, no transaction to undo)
+  2  Usage error (missing space, unknown flag, invalid layout/number)
+  3  Refused (propagated from spaces-tool/window-tool, e.g. fullscreen window/Space)
+  4  Unconfirmed / timed out (state never read back within --timeout)
+
+Examples:
+  {TOOL_NAME} 3
+  {TOOL_NAME} 3 grid
+  {TOOL_NAME} 3 tri-column --limit 3
+  {TOOL_NAME} 1 grid:1x5 -a Terminal,TextEdit,Finder
+  {TOOL_NAME} 3 --from-space 1 --tile grid --gap 8
+  {TOOL_NAME} next main-left --focused-first
+  spaces-tool windows --app "/Safari|Firefox/" -j | {TOOL_NAME} 3 --tile columns
+  window-tool list --onscreen -j | jq '.windows[] | .wid' | {TOOL_NAME} 2 --tile grid
+  {TOOL_NAME} --undo
+  {TOOL_NAME} history -j""")
+
+
+def print_subcommand_help(sub):
+    if sub == "move":
+        print(f"""Usage: {TOOL_NAME} [move] <space> [layout] [options]
+
+Move targeted windows to <space> via `spaces-tool move --space`, switch to <space>
+(unless --no-follow), restore focus to the originally focused window if it moved
+with the selection (unless --no-focus), optionally tile with `window-tool tile`,
+and save an undo snapshot to ~/.local/state/macos-gui/app_to_space_state.json.
+
+Space forms:
+  <N> | next | prev | back | first | last-space | current | id:<id> | <uuid>
+
+Stdin piping:
+  When stdin is piped (or --stdin is passed), accepts:
+    - `spaces-tool windows -j` / `window-tool list -j` / `spaces-tool list -j`
+    - `spaces-tool current -j` / `window-tool front -j`
+    - JSON arrays or NDJSON objects containing `wid`
+    - Plain lines of numeric `wid`s or app names
+
+Examples:
+  {TOOL_NAME} 3
+  {TOOL_NAME} 3 grid --limit 4 --gap 8
+  {TOOL_NAME} 1 grid:1x5 -a Terminal,TextEdit,Finder
+  {TOOL_NAME} 3 --app Safari --no-follow
+  spaces-tool windows --app Terminal -j | {TOOL_NAME} 2 --tile tri-column""")
+    elif sub == "undo":
+        print(f"""Usage: {TOOL_NAME} undo [options]
+       {TOOL_NAME} --undo [options]
+
+Revert the most recent active transaction (or a specific --id) recorded by
+`{TOOL_NAME}`: moves still-open windows back to their original Spaces, switches
+back to the origin Space (unless --no-follow), restores pre-tile bounds (unless
+--no-bounds), and restores focus to the originally focused window.
+
+Options:
+  --id <tx_id>       Undo a specific transaction ID (see `{TOOL_NAME} history`)
+  --no-follow        Do not switch back to the origin Space
+  --no-bounds        Skip restoring pre-tile window bounds
+  --no-focus         Skip restoring focus to the originally focused window
+  -t, --timeout <S>  Read-back timeout per call (default: 3.0)
+  -n, --dry-run      Preview undo steps without changing windows or state
+  -j, --json         Single-line JSON output
+  -v, --verbose      Diagnostics to stderr
+  -q, --quiet        Suppress non-essential stdout text""")
+    elif sub == "history":
+        print(f"""Usage: {TOOL_NAME} history [options]
+
+Inspect or clear saved undo snapshots stored in:
+  $XDG_STATE_HOME/macos-gui/app_to_space_state.json
+  (default: ~/.local/state/macos-gui/app_to_space_state.json)
+
+Options:
+  --limit <N>        Show at most the last N transactions (default: 10)
+  --clear            Remove all saved transactions
+  -j, --json         Single-line JSON output
+  -q, --quiet        Print only transaction IDs""")
+    else:
+        print_global_help()
+
+
+# MARK: - Core Operations
+
+def resolve_relative_space(space_arg, spaces_list_json, current_json):
+    """
+    Resolve relative space names (next/prev/first/last-space/current) on the active
+    display to a concrete SpaceStub dict when possible so multi-selector moves
+    and --follow agree on the exact destination Space.
+    """
+    if not isinstance(spaces_list_json, dict) or not isinstance(current_json, dict):
+        return None
+    cur_disp = current_json.get("display") or {}
+    cur_sp = current_json.get("space") or {}
+    cur_disp_uuid = cur_disp.get("uuid")
+    cur_sp_id = cur_sp.get("id")
+
+    disp_spaces = []
+    for d in spaces_list_json.get("displays", []):
+        if cur_disp_uuid and d.get("uuid") == cur_disp_uuid:
+            disp_spaces = d.get("spaces", [])
+            break
+    if not disp_spaces and spaces_list_json.get("displays"):
+        disp_spaces = spaces_list_json["displays"][0].get("spaces", [])
+
+    if not disp_spaces:
+        return None
+
+    low = space_arg.lower()
+    if low == "current":
+        return cur_sp if cur_sp else None
+    if low == "first":
+        return disp_spaces[0]
+    if low == "last-space":
+        return disp_spaces[-1]
+    if low in ("next", "prev") and cur_sp_id is not None:
+        for i, sp in enumerate(disp_spaces):
+            if sp.get("id") == cur_sp_id:
+                ni = i + (1 if low == "next" else -1)
+                if 0 <= ni < len(disp_spaces):
+                    return disp_spaces[ni]
+                return None
+    if space_arg.isdigit():
+        idx = int(space_arg)
+        for sp in disp_spaces:
+            if sp.get("display_index") == idx:
+                return sp
+    if low.startswith("id:") and low[3:].isdigit():
+        sid = int(low[3:])
+        for sp in disp_spaces:
+            if sp.get("id") == sid:
+                return sp
+    for sp in disp_spaces:
+        u = str(sp.get("uuid") or "")
+        if u and u.lower().startswith(low):
+            return sp
+    return None
+
+
+def collect_move_items(resp):
+    """Normalize single or batch spaces-tool move JSON into (moved, unchanged, skipped)."""
+    moved, unchanged, skipped = [], [], []
+    if not isinstance(resp, dict):
+        return moved, unchanged, skipped
+    if resp.get("batch"):
+        moved = list(resp.get("moved") or [])
+        unchanged = list(resp.get("unchanged") or [])
+        skipped = list(resp.get("skipped") or [])
+    else:
+        win = resp.get("window")
+        if isinstance(win, dict):
+            item = {
+                "wid": win.get("wid"),
+                "app": win.get("app"),
+                "title": win.get("title"),
+                "changed": bool(resp.get("changed")),
+                "display": resp.get("display"),
+                "was_space": resp.get("was_space"),
+                "now_space": resp.get("now_space"),
+            }
+            if resp.get("changed"):
+                moved.append(item)
+            else:
+                unchanged.append(item)
+    return moved, unchanged, skipped
+
+
+def cmd_move(opts):
+    t_start = time.monotonic()
+    as_json = opts["json"]
+    verbose = opts["verbose"]
+    quiet = opts["quiet"]
+    dry_run = opts["dry_run"]
+
+    spaces_bin = resolve_tool("spaces-tool")
+    window_bin = resolve_tool("window-tool")
+    if not spaces_bin:
+        die("spaces-tool not found in PATH or repo tools/", ExitCode.FAILED, as_json)
+    if not window_bin:
+        die("window-tool not found in PATH or repo tools/", ExitCode.FAILED, as_json)
+
+    space_arg = opts["space"]
+    layout = opts["layout"]
+    if layout and not is_valid_layout(layout):
+        die(f"invalid layout or preset '{layout}'", ExitCode.USAGE, as_json)
+
+    # Read piped targets if enabled
+    piped_wids, piped_apps = [], []
+    use_stdin = opts["stdin_mode"] == "force" or (
+        opts["stdin_mode"] == "auto" and not sys.stdin.isatty()
+    )
+    if use_stdin:
+        stdin_text = sys.stdin.read()
+        piped_wids, piped_apps = parse_stdin_targets(stdin_text)
+        vlog(verbose, f"stdin parsed: {len(piped_wids)} wid(s), {len(piped_apps)} app(s)")
+
+    app_selectors = list(opts["apps"]) + piped_apps
+    win_selectors = list(opts["windows"]) + [str(w) for w in piped_wids]
+    from_space = opts["from_space"]
+    select_all = opts["all"]
+
+    # Default selector when nothing explicit was provided
+    if not app_selectors and not win_selectors and not from_space and not select_all:
+        app_selectors = ["current"]
+
+    # 1. Capture pre-move snapshot (active space, focused window, window bounds/spaces)
+    _, current_info, _ = run_tool_json(spaces_bin, ["current", "-j"], verbose=verbose)
+    _, front_info, _ = run_tool_json(window_bin, ["front", "-j"], verbose=verbose)
+    _, list_info, _ = run_tool_json(spaces_bin, ["list", "--no-windows", "-j"], verbose=verbose)
+    _, wins_info, _ = run_tool_json(spaces_bin, ["windows", "-j"], verbose=verbose)
+
+    origin_space = (current_info or {}).get("space") if isinstance(current_info, dict) else None
+    origin_display = (current_info or {}).get("display") if isinstance(current_info, dict) else None
+
+    front_win = (front_info or {}).get("window") if isinstance(front_info, dict) else None
+    if not front_win and isinstance(current_info, dict):
+        front_win = current_info.get("frontmost_window")
+    origin_focused_wid = front_win.get("wid") if isinstance(front_win, dict) else None
+
+    windows_by_wid = {}
+    if isinstance(wins_info, dict):
+        for w in wins_info.get("windows", []) or []:
+            if isinstance(w, dict) and w.get("wid") is not None:
+                windows_by_wid[int(w["wid"])] = w
+
+    # Resolve relative target space once against active display so all selectors share it
+    resolved_target = resolve_relative_space(space_arg, list_info, current_info)
+    if space_arg.lower() in ("next", "prev") and resolved_target is None and isinstance(list_info, dict):
+        # Likely at first/last boundary -> let spaces-tool return exact exit 3 refusal,
+        # or pass space_arg directly.
+        move_space_arg = space_arg
+    elif resolved_target and resolved_target.get("id") is not None:
+        move_space_arg = f"id:{resolved_target['id']}"
+    else:
+        move_space_arg = space_arg
+
+    # 2. Build ordered spaces-tool move invocations
+    move_calls = []
+    common_move_flags = ["--space", move_space_arg, "--timeout", str(opts["timeout"]), "-j"]
+    if opts["title"]:
+        common_move_flags += ["--title", opts["title"]]
+    if opts["regex"]:
+        common_move_flags.append("--regex")
+    if dry_run:
+        common_move_flags.append("--dry-run")
+
+    if select_all:
+        args = ["move", "--all"]
+        if from_space:
+            args += ["--from-space", from_space]
+        args += common_move_flags
+        move_calls.append(("all", args))
+    elif from_space and not app_selectors and not win_selectors:
+        args = ["move", "--from-space", from_space] + common_move_flags
+        move_calls.append((f"from-space:{from_space}", args))
+    else:
+        for app_pat in app_selectors:
+            args = ["move", "--app", app_pat]
+            if from_space:
+                args += ["--from-space", from_space]
+            args += common_move_flags
+            move_calls.append((f"app:{app_pat}", args))
+        for win_sel in win_selectors:
+            args = ["move", str(win_sel)] + common_move_flags
+            move_calls.append((f"window:{win_sel}", args))
+
+    all_moved = []
+    all_unchanged = []
+    all_skipped = []
+    ordered_target_wids = []
+    seen_target_wids = set()
+    dest_space_stub = resolved_target
+    first_error = None
+    first_error_code = None
+
+    for label, args in move_calls:
+        rc, resp, err = run_tool_json(spaces_bin, args, verbose=verbose, timeout_sec=max(15.0, opts["timeout"] + 10.0))
+        if rc != 0:
+            if len(move_calls) == 1:
+                die(err or f"spaces-tool move failed for {label}", rc, as_json)
+            # In multi-selector batches, record missing-target errors only if nothing matches overall,
+            # but abort immediately on usage (2), refusal (3), or unconfirmed (4).
+            if rc in (ExitCode.USAGE, ExitCode.REFUSED, ExitCode.UNCONFIRMED):
+                die(err or f"spaces-tool move failed for {label}", rc, as_json)
+            if first_error is None:
+                first_error = err
+                first_error_code = rc
+            vlog(verbose, f"selector '{label}' returned exit {rc}: {err}")
+            continue
+
+        moved, unchanged, skipped = collect_move_items(resp)
+        for item in moved:
+            wid = item.get("wid")
+            if wid is not None and wid not in seen_target_wids:
+                seen_target_wids.add(wid)
+                ordered_target_wids.append(int(wid))
+                all_moved.append(item)
+            if not dest_space_stub and isinstance(item.get("now_space"), dict):
+                dest_space_stub = item["now_space"]
+        for item in unchanged:
+            wid = item.get("wid")
+            if wid is not None and wid not in seen_target_wids:
+                seen_target_wids.add(wid)
+                ordered_target_wids.append(int(wid))
+                all_unchanged.append(item)
+            if not dest_space_stub and isinstance(item.get("now_space"), dict):
+                dest_space_stub = item["now_space"]
+        for item in skipped:
+            all_skipped.append(item)
+
+    if not ordered_target_wids:
+        if all_skipped:
+            die(
+                f"no eligible windows moved ({len(all_skipped)} skipped)",
+                ExitCode.REFUSED,
+                as_json,
+                extra={"skipped": all_skipped},
+            )
+        die(
+            first_error or "no matching windows found",
+            first_error_code or ExitCode.FAILED,
+            as_json,
+        )
+
+    # 3. Follow to destination Space if requested
+    switched = False
+    switch_info = None
+    dest_space_id = dest_space_stub.get("id") if isinstance(dest_space_stub, dict) else None
+    origin_space_id = origin_space.get("id") if isinstance(origin_space, dict) else None
+    need_switch = bool(opts["follow"]) and (dest_space_id is None or dest_space_id != origin_space_id)
+
+    if need_switch:
+        switch_target = f"id:{dest_space_id}" if dest_space_id is not None else space_arg
+        sw_args = ["switch", switch_target, "--timeout", str(opts["timeout"]), "-j"]
+        if opts["display"]:
+            sw_args += ["-d", opts["display"]]
+        if dry_run:
+            sw_args.append("--dry-run")
+        rc, sw_resp, sw_err = run_tool_json(spaces_bin, sw_args, verbose=verbose, timeout_sec=max(15.0, opts["timeout"] + 10.0))
+        if rc != 0:
+            die(sw_err or f"failed to switch to Space '{switch_target}'", rc, as_json)
+        switch_info = sw_resp
+        switched = bool(sw_resp.get("changed")) if isinstance(sw_resp, dict) else (not dry_run)
+        if not dest_space_stub and isinstance(sw_resp, dict) and isinstance(sw_resp.get("now"), dict):
+            dest_space_stub = sw_resp["now"]
+            dest_space_id = dest_space_stub.get("id")
+
+    # 4. Preserve focus on originally focused window ONLY if it resides on destination Space
+    focus_restored = False
+    focus_wid = None
+    origin_on_dest = False
+    if origin_focused_wid is not None:
+        if int(origin_focused_wid) in seen_target_wids:
+            origin_on_dest = True
+        else:
+            wmeta = windows_by_wid.get(int(origin_focused_wid))
+            if wmeta and dest_space_id is not None and wmeta.get("space_id") == dest_space_id:
+                origin_on_dest = True
+
+    if opts["keep_focus"] and origin_focused_wid is not None and origin_on_dest:
+        focus_wid = int(origin_focused_wid)
+        if not dry_run:
+            f_args = ["focus", str(focus_wid), "--timeout", str(opts["timeout"]), "-j"]
+            rc, _, f_err = run_tool_json(window_bin, f_args, verbose=verbose)
+            if rc == 0:
+                focus_restored = True
+            else:
+                vlog(verbose, f"warning: focus restore for wid {focus_wid} exited {rc}: {f_err}")
+        else:
+            focus_restored = True
+
+    # 5. Optional tiling via window-tool tile
+    tile_result = None
+    tiled_wids = set()
+    if layout:
+        tile_args = ["tile"]
+        for wid in ordered_target_wids:
+            tile_args += ["-w", str(wid)]
+        tile_args.append(layout)
+        tile_args += ["--gap", str(opts["gap"]), "--timeout", str(opts["timeout"]), "-j"]
+        if opts["limit"] is not None:
+            tile_args += ["--limit", str(opts["limit"])]
+        if opts["raise_windows"]:
+            tile_args.append("--raise")
+        if opts["keep_focus"] and origin_on_dest:
+            tile_args.append("--keep-focus")
+        if opts["focused_first"]:
+            tile_args.append("--focused-first")
+        if opts["display"]:
+            tile_args += ["-d", opts["display"]]
+        if not opts["follow"] and dest_space_id != origin_space_id:
+            tile_args.append("--include-offscreen")
+        if dry_run:
+            tile_args.append("--dry-run")
+
+        rc, t_resp, t_err = run_tool_json(window_bin, tile_args, verbose=verbose, timeout_sec=max(15.0, opts["timeout"] + 10.0))
+        if rc != 0:
+            die(t_err or f"window-tool tile '{layout}' failed", rc, as_json)
+        tile_result = t_resp
+        if isinstance(t_resp, dict):
+            for tw in t_resp.get("windows", []) or []:
+                if isinstance(tw, dict) and tw.get("wid") is not None:
+                    tiled_wids.add(int(tw["wid"]))
+
+    # 6. Record undo transaction in XDG state
+    tx_id = None
+    changed_any = bool(all_moved) or bool(switched) or bool(
+        isinstance(tile_result, dict) and tile_result.get("changed")
+    )
+    if not dry_run and not opts["no_record"] and (all_moved or tiled_wids or switched):
+        tx_id = f"tx-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{secrets.token_hex(2)}"
+        tx_windows = []
+        # Index tile was_bounds if available (more accurate than CG bounds in some cases)
+        tile_was_bounds = {}
+        if isinstance(tile_result, dict):
+            for tw in tile_result.get("windows", []) or []:
+                if isinstance(tw, dict) and tw.get("wid") is not None and isinstance(tw.get("was_bounds"), dict):
+                    tile_was_bounds[int(tw["wid"])] = tw["was_bounds"]
+
+        for item in all_moved + all_unchanged:
+            wid = int(item["wid"])
+            pre = windows_by_wid.get(wid, {})
+            was_sp = item.get("was_space") if isinstance(item.get("was_space"), dict) else {}
+            now_sp = item.get("now_space") if isinstance(item.get("now_space"), dict) else {}
+            was_bounds = tile_was_bounds.get(wid) or pre.get("bounds")
+            tx_windows.append({
+                "wid": wid,
+                "app": item.get("app") or pre.get("app"),
+                "title": item.get("title") or pre.get("title"),
+                "was_space_id": was_sp.get("id") if was_sp else pre.get("space_id"),
+                "was_space_display_index": was_sp.get("display_index") if was_sp else pre.get("space_display_index"),
+                "now_space_id": now_sp.get("id") if now_sp else dest_space_id,
+                "moved": bool(item.get("changed")),
+                "tiled": wid in tiled_wids,
+                "was_bounds": was_bounds,
+            })
+
+        tx = {
+            "id": tx_id,
+            "at": iso_now(),
+            "target_space": dest_space_stub,
+            "origin_space": origin_space,
+            "origin_display_uuid": (origin_display or {}).get("uuid") if isinstance(origin_display, dict) else None,
+            "origin_focused_wid": origin_focused_wid,
+            "layout": layout,
+            "followed": bool(opts["follow"]),
+            "switched": switched,
+            "undone": False,
+            "windows": tx_windows,
+        }
+        record_transaction(tx)
+        vlog(verbose, f"saved undo transaction {tx_id} ({len(tx_windows)} window(s))")
+
+    elapsed_ms = int((time.monotonic() - t_start) * 1000)
+
+    payload = {
+        "success": True,
+        "action": "move",
+        "changed": changed_any,
+        "dry_run": dry_run,
+        "transaction_id": tx_id,
+        "target_space": dest_space_stub,
+        "origin_space": origin_space,
+        "matched_count": len(ordered_target_wids),
+        "moved_count": len(all_moved),
+        "unchanged_count": len(all_unchanged),
+        "skipped_count": len(all_skipped),
+        "followed": bool(opts["follow"]),
+        "switched": switched,
+        "focus_preserved": focus_restored,
+        "focused_wid": focus_wid,
+        "layout": layout,
+        "moved": all_moved,
+        "unchanged": all_unchanged,
+        "skipped": all_skipped,
+        "tile": tile_result,
+        "ms": elapsed_ms,
+    }
+
+    if as_json:
+        emit_json(payload)
+    elif not quiet:
+        sp_label = (
+            f"Space {dest_space_stub.get('display_index', dest_space_stub.get('index', space_arg))}"
+            if isinstance(dest_space_stub, dict)
+            else f"Space {space_arg}"
+        )
+        prefix = "[dry-run] " if dry_run else ""
+        parts = [f"{prefix}{len(all_moved)} moved"]
+        if all_unchanged:
+            parts.append(f"{len(all_unchanged)} already there")
+        if all_skipped:
+            parts.append(f"{len(all_skipped)} skipped")
+        summary = f"{', '.join(parts)} -> {sp_label}"
+        if switched:
+            summary += " (followed)"
+        if focus_restored and focus_wid:
+            summary += f" [focus wid {focus_wid}]"
+        if layout:
+            t_cnt = len(tiled_wids) if not dry_run else (
+                len((tile_result or {}).get("windows", [])) if isinstance(tile_result, dict) else 0
+            )
+            summary += f" [tiled {t_cnt} as {layout}]"
+        if tx_id:
+            summary += f" ({tx_id})"
+        print(summary)
+
+
+def cmd_undo(opts):
+    t_start = time.monotonic()
+    as_json = opts["json"]
+    verbose = opts["verbose"]
+    quiet = opts["quiet"]
+    dry_run = opts["dry_run"]
+
+    spaces_bin = resolve_tool("spaces-tool")
+    window_bin = resolve_tool("window-tool")
+    if not spaces_bin:
+        die("spaces-tool not found in PATH or repo tools/", ExitCode.FAILED, as_json)
+    if not window_bin:
+        die("window-tool not found in PATH or repo tools/", ExitCode.FAILED, as_json)
+
+    st = load_state()
+    txs = st.get("transactions", [])
+    target_tx = None
+    target_idx = None
+
+    if opts["tx_id"]:
+        for i in range(len(txs) - 1, -1, -1):
+            if txs[i].get("id") == opts["tx_id"]:
+                target_tx = txs[i]
+                target_idx = i
+                break
+        if target_tx is None:
+            die(f"transaction '{opts['tx_id']}' not found in history", ExitCode.FAILED, as_json)
+    else:
+        for i in range(len(txs) - 1, -1, -1):
+            if not txs[i].get("undone"):
+                target_tx = txs[i]
+                target_idx = i
+                break
+        if target_tx is None:
+            die("no active transaction to undo (see `app-to-space history`)", ExitCode.FAILED, as_json)
+
+    # Check currently live windows so closed windows are skipped cleanly
+    _, wins_info, _ = run_tool_json(spaces_bin, ["windows", "-j"], verbose=verbose)
+    live_wids = set()
+    if isinstance(wins_info, dict):
+        for w in wins_info.get("windows", []) or []:
+            if isinstance(w, dict) and w.get("wid") is not None:
+                live_wids.add(int(w["wid"]))
+
+    restored_spaces = []
+    restored_bounds = []
+    skipped = []
+
+    # 1. Move each moved window back to its original Space
+    for w in target_tx.get("windows", []) or []:
+        wid = int(w["wid"])
+        if live_wids and wid not in live_wids:
+            skipped.append({"wid": wid, "app": w.get("app"), "reason": "window closed"})
+            continue
+        was_sid = w.get("was_space_id")
+        if w.get("moved") and was_sid is not None:
+            m_args = ["move", str(wid), "--space", f"id:{was_sid}", "--timeout", str(opts["timeout"]), "-j"]
+            if dry_run:
+                m_args.append("--dry-run")
+            rc, m_resp, m_err = run_tool_json(spaces_bin, m_args, verbose=verbose)
+            if rc == 0:
+                restored_spaces.append({"wid": wid, "app": w.get("app"), "space_id": was_sid})
+            else:
+                skipped.append({"wid": wid, "app": w.get("app"), "reason": m_err or f"move exit {rc}"})
+
+    # 2. Switch back to origin Space if we switched during the original transaction
+    switched_back = False
+    origin_space = target_tx.get("origin_space")
+    origin_sid = origin_space.get("id") if isinstance(origin_space, dict) else None
+    if not opts["no_follow_undo"] and origin_sid is not None and target_tx.get("switched"):
+        sw_args = ["switch", f"id:{origin_sid}", "--timeout", str(opts["timeout"]), "-j"]
+        if target_tx.get("origin_display_uuid"):
+            sw_args += ["-d", str(target_tx["origin_display_uuid"])]
+        if dry_run:
+            sw_args.append("--dry-run")
+        rc, sw_resp, sw_err = run_tool_json(spaces_bin, sw_args, verbose=verbose)
+        if rc == 0:
+            switched_back = bool(sw_resp.get("changed")) if isinstance(sw_resp, dict) else True
+        else:
+            vlog(verbose, f"warning: switch back to origin space failed: {sw_err}")
+
+    # 3. Restore pre-tile window bounds
+    if not opts["no_bounds"]:
+        for w in target_tx.get("windows", []) or []:
+            wid = int(w["wid"])
+            if not w.get("tiled"):
+                continue
+            if live_wids and wid not in live_wids:
+                continue
+            b = w.get("was_bounds")
+            if not isinstance(b, dict):
+                continue
+            bw = int(round(b.get("width", 0)))
+            bh = int(round(b.get("height", 0)))
+            bx = int(round(b.get("x", 0)))
+            by = int(round(b.get("y", 0)))
+            if bw <= 0 or bh <= 0:
+                continue
+            r_args = [
+                "resize", str(wid), f"{bw}x{bh}",
+                "--at", f"{bx},{by}",
+                "--timeout", str(opts["timeout"]), "-j",
+            ]
+            if dry_run:
+                r_args.append("--dry-run")
+            rc, _, r_err = run_tool_json(window_bin, r_args, verbose=verbose)
+            if rc == 0:
+                restored_bounds.append({"wid": wid, "app": w.get("app"), "bounds": b})
+            else:
+                vlog(verbose, f"warning: restore bounds for wid {wid} failed: {r_err}")
+
+    # 4. Restore focus to origin_focused_wid
+    focus_restored = False
+    origin_wid = target_tx.get("origin_focused_wid")
+    if not opts["no_focus_undo"] and origin_wid is not None:
+        if not live_wids or int(origin_wid) in live_wids:
+            if not dry_run:
+                rc, _, _ = run_tool_json(
+                    window_bin,
+                    ["focus", str(origin_wid), "--timeout", str(opts["timeout"]), "-j"],
+                    verbose=verbose,
+                )
+                focus_restored = rc == 0
+            else:
+                focus_restored = True
+
+    if not dry_run and target_idx is not None:
+        txs[target_idx]["undone"] = True
+        txs[target_idx]["undone_at"] = iso_now()
+        st["transactions"] = txs
+        save_state(st)
+
+    elapsed_ms = int((time.monotonic() - t_start) * 1000)
+    payload = {
+        "success": True,
+        "action": "undo",
+        "dry_run": dry_run,
+        "transaction_id": target_tx.get("id"),
+        "restored_spaces_count": len(restored_spaces),
+        "restored_bounds_count": len(restored_bounds),
+        "skipped_count": len(skipped),
+        "switched_back": switched_back,
+        "focus_restored": focus_restored,
+        "origin_space": origin_space,
+        "restored_spaces": restored_spaces,
+        "restored_bounds": restored_bounds,
+        "skipped": skipped,
+        "ms": elapsed_ms,
+    }
+
+    if as_json:
+        emit_json(payload)
+    elif not quiet:
+        prefix = "[dry-run] " if dry_run else ""
+        parts = [f"{prefix}undid {target_tx.get('id')}: {len(restored_spaces)} moved back"]
+        if restored_bounds:
+            parts.append(f"{len(restored_bounds)} bounds restored")
+        if switched_back:
+            parts.append("switched back")
+        if focus_restored:
+            parts.append(f"refocused wid {origin_wid}")
+        if skipped:
+            parts.append(f"{len(skipped)} skipped")
+        print(", ".join(parts))
+
+
+def cmd_history(opts):
+    as_json = opts["json"]
+    quiet = opts["quiet"]
+
+    if opts["clear"]:
+        st = {"version": 1, "transactions": []}
+        if not opts["dry_run"]:
+            save_state(st)
+        if as_json:
+            emit_json({"success": True, "action": "history", "cleared": True, "dry_run": opts["dry_run"]})
+        elif not quiet:
+            prefix = "[dry-run] " if opts["dry_run"] else ""
+            print(f"{prefix}Cleared app-to-space transaction history.")
+        return
+
+    st = load_state()
+    txs = list(reversed(st.get("transactions", [])))
+    limit = opts["history_limit"]
+    if limit is not None:
+        txs = txs[:limit]
+
+    if as_json:
+        emit_json({
+            "success": True,
+            "action": "history",
+            "state_file": str(state_file()),
+            "count": len(txs),
+            "transactions": txs,
+        })
+        return
+
+    if not txs:
+        if not quiet:
+            print("No saved transactions.")
+        return
+
+    for tx in txs:
+        if quiet:
+            print(tx.get("id", ""))
+            continue
+        status = "undone" if tx.get("undone") else "active"
+        t_sp = tx.get("target_space") or {}
+        sp_idx = t_sp.get("display_index", t_sp.get("index", "?")) if isinstance(t_sp, dict) else "?"
+        wins = tx.get("windows", []) or []
+        apps = sorted({str(w.get("app") or "?") for w in wins})
+        lay = f" layout={tx['layout']}" if tx.get("layout") else ""
+        print(f"{tx.get('id')}  [{status:6}]  {tx.get('at', '')}  -> Space {sp_idx}{lay}  ({len(wins)} win: {', '.join(apps)})")
+
+
+# MARK: - CLI Argument Parsing
+
+def parse_args(argv):
+    opts = {
+        "cmd": None,
+        "space": None,
+        "layout": None,
+        "apps": [],
+        "windows": [],
+        "from_space": None,
+        "all": False,
+        "title": None,
+        "regex": False,
+        "stdin_mode": "auto",  # auto | force | off
+        "limit": None,
+        "gap": 8,
+        "focused_first": False,
+        "raise_windows": True,
+        "follow": True,
+        "keep_focus": True,
+        "display": None,
+        "timeout": 3.0,
+        "no_record": False,
+        "tx_id": None,
+        "no_follow_undo": False,
+        "no_bounds": False,
+        "no_focus_undo": False,
+        "history_limit": 10,
+        "clear": False,
+        "dry_run": False,
+        "json": False,
+        "verbose": False,
+        "quiet": False,
+        "help": False,
+        "help_target": None,
+        "version": False,
+    }
+
+    # Pre-scan for -j/--json so usage errors also honor JSON mode
+    for a in argv:
+        if a in ("-j", "--json") or (a.startswith("-") and not a.startswith("--") and "j" in a[1:] and not a.startswith("-a") and not a.startswith("-w") and not a.startswith("-l") and not a.startswith("-d") and not a.startswith("-t")):
+            opts["json"] = True
+
+    known_flags = {
+        "-h", "--help", "-V", "--version", "-j", "--json", "-v", "--verbose",
+        "-q", "--quiet", "-n", "--dry-run", "--undo", "--all", "--regex",
+        "--stdin", "--no-stdin", "--focused-first", "--raise", "--no-raise",
+        "--follow", "--no-follow", "--keep-focus", "--no-focus", "--no-record",
+        "--no-bounds", "--clear", "-a", "--app", "-w", "--window", "-l",
+        "--tile", "--layout", "--from-space", "--title", "--limit", "--max",
+        "--gap", "-d", "--display", "-t", "--timeout", "--id",
+    }
+
+    def need_val(idx, flag, allow_dash=False):
+        if idx + 1 >= len(argv):
+            die(f"option '{flag}' requires a value", ExitCode.USAGE, opts["json"])
+        nxt = argv[idx + 1]
+        if not allow_dash and nxt in known_flags:
+            die(f"option '{flag}' requires a value (got flag '{nxt}')", ExitCode.USAGE, opts["json"])
+        return nxt
+
+    positionals = []
+    i = 0
+    end_of_opts = False
+    while i < len(argv):
+        arg = argv[i]
+        if end_of_opts:
+            positionals.append(arg)
+            i += 1
+            continue
+        if arg == "--":
+            end_of_opts = True
+            i += 1
+            continue
+
+        # Handle --opt=val syntax cleanly
+        if arg.startswith("--") and "=" in arg:
+            flag, val = arg.split("=", 1)
+            argv = argv[:i] + [flag, val] + argv[i + 1:]
+            arg = flag
+
+        if arg in ("-h", "--help"):
+            opts["help"] = True
+        elif arg in ("-V", "--version"):
+            opts["version"] = True
+        elif arg in ("-j", "--json"):
+            opts["json"] = True
+        elif arg in ("-v", "--verbose"):
+            opts["verbose"] = True
+        elif arg in ("-q", "--quiet"):
+            opts["quiet"] = True
+        elif arg in ("-n", "--dry-run"):
+            opts["dry_run"] = True
+        elif arg == "--undo":
+            opts["cmd"] = "undo"
+        elif arg in ("-a", "--app"):
+            val = need_val(i, arg)
+            opts["apps"].append(val)
+            i += 1
+        elif arg in ("-w", "--window"):
+            val = need_val(i, arg)
+            opts["windows"].append(val)
+            i += 1
+        elif arg in ("-l", "--tile", "--layout"):
+            val = need_val(i, arg)
+            opts["layout"] = val
+            i += 1
+        elif arg == "--from-space":
+            opts["from_space"] = need_val(i, arg)
+            i += 1
+        elif arg == "--all":
+            opts["all"] = True
+        elif arg == "--title":
+            opts["title"] = need_val(i, arg)
+            i += 1
+        elif arg == "--regex":
+            opts["regex"] = True
+        elif arg == "--stdin":
+            opts["stdin_mode"] = "force"
+        elif arg == "--no-stdin":
+            opts["stdin_mode"] = "off"
+        elif arg in ("--limit", "--max"):
+            raw = need_val(i, arg)
+            try:
+                n = int(raw)
+                if n <= 0:
+                    raise ValueError()
+            except ValueError:
+                die(f"invalid {arg} value '{raw}' (expected positive integer)", ExitCode.USAGE, opts["json"])
+            opts["limit"] = n
+            opts["history_limit"] = n
+            i += 1
+        elif arg == "--gap":
+            raw = need_val(i, arg)
+            try:
+                g = int(raw)
+                if g < 0:
+                    raise ValueError()
+            except ValueError:
+                die(f"invalid --gap value '{raw}' (expected integer >= 0)", ExitCode.USAGE, opts["json"])
+            opts["gap"] = g
+            i += 1
+        elif arg == "--focused-first":
+            opts["focused_first"] = True
+        elif arg == "--raise":
+            opts["raise_windows"] = True
+        elif arg == "--no-raise":
+            opts["raise_windows"] = False
+        elif arg == "--follow":
+            opts["follow"] = True
+            opts["no_follow_undo"] = False
+        elif arg == "--no-follow":
+            opts["follow"] = False
+            opts["no_follow_undo"] = True
+        elif arg == "--keep-focus":
+            opts["keep_focus"] = True
+            opts["no_focus_undo"] = False
+        elif arg == "--no-focus":
+            opts["keep_focus"] = False
+            opts["no_focus_undo"] = True
+        elif arg in ("-d", "--display"):
+            opts["display"] = need_val(i, arg)
+            i += 1
+        elif arg in ("-t", "--timeout"):
+            raw = need_val(i, arg)
+            try:
+                t = float(raw)
+                if t <= 0:
+                    raise ValueError()
+            except ValueError:
+                die(f"invalid --timeout value '{raw}' (expected number > 0)", ExitCode.USAGE, opts["json"])
+            opts["timeout"] = t
+            i += 1
+        elif arg == "--no-record":
+            opts["no_record"] = True
+        elif arg == "--id":
+            opts["tx_id"] = need_val(i, arg)
+            i += 1
+        elif arg == "--no-bounds":
+            opts["no_bounds"] = True
+        elif arg == "--clear":
+            opts["clear"] = True
+        elif arg.startswith("-") and len(arg) > 2 and not arg.startswith("--"):
+            # Bundled short boolean flags like -jn, -vq, -Vj
+            for ch in arg[1:]:
+                if ch == "h":
+                    opts["help"] = True
+                elif ch == "V":
+                    opts["version"] = True
+                elif ch == "j":
+                    opts["json"] = True
+                elif ch == "v":
+                    opts["verbose"] = True
+                elif ch == "q":
+                    opts["quiet"] = True
+                elif ch == "n":
+                    opts["dry_run"] = True
+                else:
+                    die(f"unknown option '-{ch}' in '{arg}'", ExitCode.USAGE, opts["json"])
+        elif arg.startswith("-"):
+            die(f"unknown option '{arg}'", ExitCode.USAGE, opts["json"])
+        else:
+            positionals.append(arg)
+        i += 1
+
+    # Post-process app selectors (respecting --regex)
+    expanded_apps = []
+    for raw in opts["apps"]:
+        expanded_apps.extend(split_app_selectors(raw, force_regex=opts["regex"]))
+    opts["apps"] = expanded_apps
+
+    # Dispatch subcommand
+    if positionals and positionals[0] in ("help", "version", "move", "undo", "history"):
+        first = positionals.pop(0)
+        if first == "help":
+            opts["help"] = True
+            if positionals:
+                opts["help_target"] = positionals[0]
+            return opts
+        if first == "version":
+            opts["version"] = True
+            return opts
+        if opts["cmd"] is None:
+            opts["cmd"] = first
+
+    if opts["help"]:
+        if opts["cmd"]:
+            opts["help_target"] = opts["cmd"]
+        return opts
+
+    if opts["version"]:
+        return opts
+
+    if opts["cmd"] is None:
+        if not positionals:
+            die("missing target <space> (try `app-to-space --help`)", ExitCode.USAGE, opts["json"])
+        opts["cmd"] = "move"
+
+    if opts["cmd"] == "move":
+        if not positionals:
+            die("missing target <space> (try `app-to-space move --help`)", ExitCode.USAGE, opts["json"])
+        opts["space"] = positionals[0]
+        if len(positionals) >= 2:
+            if opts["layout"] is not None:
+                die(f"unexpected extra argument '{positionals[1]}' (layout already set to '{opts['layout']}')", ExitCode.USAGE, opts["json"])
+            opts["layout"] = positionals[1]
+        if len(positionals) > 2:
+            die(f"unexpected extra argument '{positionals[2]}' (use -a/--app to specify apps)", ExitCode.USAGE, opts["json"])
+    elif opts["cmd"] in ("undo", "history"):
+        if positionals:
+            die(f"unexpected positional argument '{positionals[0]}' for '{opts['cmd']}'", ExitCode.USAGE, opts["json"])
+
+    return opts
+
+
+def main():
+    opts = parse_args(sys.argv[1:])
+
+    if opts["help"]:
+        if opts["help_target"]:
+            print_subcommand_help(opts["help_target"])
+        else:
+            print_global_help()
+        sys.exit(ExitCode.OK)
+
+    if opts["version"]:
+        prov = suite_provenance()
+        if opts["json"]:
+            emit_json(prov)
+        else:
+            dirty_suffix = "-dirty" if prov["dirty"] else ""
+            print(f"{prov['name']} {prov['version']} (macos-gui {prov['suite_version']}+{prov['commit']}{dirty_suffix})")
+        sys.exit(ExitCode.OK)
+
+    if opts["cmd"] == "move":
+        cmd_move(opts)
+    elif opts["cmd"] == "undo":
+        cmd_undo(opts)
+    elif opts["cmd"] == "history":
+        cmd_history(opts)
+    else:
+        die(f"unknown command '{opts['cmd']}'", ExitCode.USAGE, opts["json"])
+
+
+if __name__ == "__main__":
+    main()

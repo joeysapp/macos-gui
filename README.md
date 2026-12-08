@@ -33,6 +33,16 @@ Wireless screen/audio routing, CoreAudio hardware I/O, and local media playback 
 - [`audio-tool`](tools/audio-tool/README.md): CoreAudio device listing (incl. USB interfaces), default/volume/mute read-back transactions, direct IOProc playback, crash-safe WAV recording, dBFS metering, and device watching.
 - [`spotify-tool`](tools/spotify-tool/README.md): Local Apple Events Spotify controller with full `Spotify.sdef` coverage, zero-CPU `DistributedNotificationCenter` `watch`/`wait`, URL↔URI normalization (preserving collaborative `?s=`/`?pt=` share params), `<track-id|1..N> in <playlist|album>` targeted playback, HD artwork URLs, smooth `--fade` volume ducking, and complete `controls.json`.
 
+### Composed Multi-Tool Workflows (`workflows/`)
+
+First-class, shell-agnostic executables in `workflows/<name>/` that chain multiple primitive `*-tool` utilities with state tracking, stdin piping, structured `-j` JSON, dynamic Zsh completions, and regression tests — installed into `~/.local/bin` alongside the core tools via `scripts/install.sh`:
+
+- [`app-to-space`](workflows/app-to-space/README.md) *(composes `spaces-tool` + `window-tool`)*: Move the current app, comma-separated/repeatable `--app` / `--window` / `--from-space` selections, or **piped stdin** (`spaces-tool windows -j`, `window-tool list -j`, or bare `wid`s) to a target Space, follow, preserve active-window focus, optionally tile in any `window-tool tile` layout (`grid`, `grid:RxC`, `columns`, `tri-column`, `main-left`, …), and revert Spaces, bounds, and focus via stateful `--undo`.
+
+### Suite Index (`macos-gui`)
+
+- [`macos-gui`](scripts/macos-gui/README.md): Read-only suite directory & provenance CLI (`macos-gui`, `macos-gui tools`, `macos-gui workflows`, `macos-gui scripts`, `macos-gui info <name>`, `-j`) showing installed status, versions, build timestamps, composed dependencies, and `scripts/install.sh`. Never wraps or replaces individual tool executables.
+
 ### Partials, Archive & Roadmap
 
 - [`application-tools`](tools/application-tools/README.md): Post-graduation roadmap for macOS app-layer tooling (`defaults-tool`, Launch Services default handlers, TCC diagnostics); runtime window levers graduated to [`window-tool`](tools/window-tool/README.md).
@@ -123,18 +133,25 @@ spotify-tool play "3 in focus"
 curl -sL "$(spotify-tool track -j | jq -r '.track.artwork_url_hd')" -o /tmp/cover.jpg && background-tool set /tmp/cover.jpg
 ```
 
-### Zsh Helper Functions (Drop into `~/.zshrc`)
+### Composed Workflows (Installed Binaries)
+
+High-leverage multi-step chains graduate from ad-hoc shell functions into standalone, auto-completed executables under `workflows/`:
 
 ```zsh
-# Move current app's windows to Space $1, follow, keep focus, and optionally tile ($2: grid|tri-column|columns, $3: limit)
-app-to-space() {
-  local sp="$1" layout="${2:-}" lim="${3:-4}"
-  local wid="$(window-tool front -j | jq -r '.window.wid')"
-  spaces-tool move --app current --space "$sp" --follow || return
-  [[ -n "$wid" && "$wid" != "null" ]] && window-tool focus "$wid" -q
-  [[ -n "$layout" ]] && window-tool tile --app current "$layout" --limit "$lim" --gap 8 --raise --keep-focus
-}
-# Usage: app-to-space 3 | app-to-space 3 grid 4 | app-to-space 3 tri-column 3
+# Move current app to Space 3, follow, keep focus, and tile (saves undo snapshot)
+app-to-space 3
+app-to-space 3 grid --limit 4
+app-to-space 3 tri-column --limit 3
+app-to-space 1 grid:1x5 -a Terminal,TextEdit,Finder
+
+# Pipe filtered windows directly from spaces-tool / window-tool
+spaces-tool windows --app "/Safari|Firefox/" -j | app-to-space 3 --tile columns
+
+# Revert the last move + tile (restores Spaces, pre-tile bounds, and focus)
+app-to-space --undo
+
+# Inspect all installed tools, workflows, versions, build dates, and scripts
+macos-gui
 ```
 
 ---
@@ -175,4 +192,6 @@ autoload -Uz compinit && compinit
   ./tools/airplay-tool/check.sh
   ./tools/audio-tool/check.sh
   ./tools/spotify-tool/check.sh
+  ./workflows/app-to-space/check.sh
+  ./scripts/macos-gui/check.sh
   ```

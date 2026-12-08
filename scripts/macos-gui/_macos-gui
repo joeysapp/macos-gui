@@ -1,0 +1,75 @@
+#compdef macos-gui
+
+# Zsh completion for macos-gui (read-only suite index & status CLI).
+
+_macos-gui_items() {
+    local tool=${commands[macos-gui]}
+    local -a items
+    if [[ -n $tool ]]; then
+        local name
+        while IFS= read -r name; do
+            [[ -n $name ]] && items+=("$name")
+        done < <("$tool" --no-probe -q 2>/dev/null)
+    fi
+    (( $#items )) && _describe -t items 'tool or workflow' items
+}
+
+_macos-gui() {
+    local -a cmds
+    cmds=(
+        'list:Show full suite overview (tools, workflows, scripts)'
+        'status:Alias for list'
+        'tools:List primitive *-tool utilities'
+        'workflows:List composed multi-tool workflows'
+        'scripts:List maintenance scripts'
+        'info:Show detailed metadata for one tool or workflow'
+        'version:Show suite version and git provenance'
+        'help:Show global or per-command help'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'command' cmds
+        _arguments -s \
+            '--bin-dir[Override bin directory to inspect]:directory:_files -/' \
+            '--comp-dir[Override completions directory to inspect]:directory:_files -/' \
+            '--no-probe[Skip probing binary -V -j metadata]' \
+            '(-j --json)'{-j,--json}'[Single-line JSON output]' \
+            '(-q --quiet)'{-q,--quiet}'[Print names only]' \
+            '(-v --verbose)'{-v,--verbose}'[Diagnostics to stderr]' \
+            '(-V --version)'{-V,--version}'[Show suite version]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+        return
+    fi
+
+    case "$words[2]" in
+        info)
+            _arguments -s \
+                '1:tool or workflow:_macos-gui_items' \
+                '--bin-dir[Override bin directory]:directory:_files -/' \
+                '--comp-dir[Override completions directory]:directory:_files -/' \
+                '--no-probe[Skip probing binary -V -j metadata]' \
+                '(-j --json)'{-j,--json}'[Single-line JSON output]' \
+                '(-v --verbose)'{-v,--verbose}'[Diagnostics to stderr]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            return
+            ;;
+        help)
+            local -a topics=('list' 'status' 'tools' 'workflows' 'scripts' 'info')
+            _describe -t topics 'help topic' topics
+            return
+            ;;
+        *)
+            _arguments -s \
+                '--bin-dir[Override bin directory]:directory:_files -/' \
+                '--comp-dir[Override completions directory]:directory:_files -/' \
+                '--no-probe[Skip probing binary -V -j metadata]' \
+                '(-j --json)'{-j,--json}'[Single-line JSON output]' \
+                '(-q --quiet)'{-q,--quiet}'[Print names only]' \
+                '(-v --verbose)'{-v,--verbose}'[Diagnostics to stderr]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            return
+            ;;
+    esac
+}
+
+_macos-gui "$@"

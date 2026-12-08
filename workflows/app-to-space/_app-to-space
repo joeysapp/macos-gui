@@ -1,0 +1,273 @@
+#compdef app-to-space
+
+# Zsh completion for app-to-space (composed workflow: spaces-tool + window-tool).
+# Dynamically reads Spaces, running apps, windows, and undo transaction IDs.
+
+_app-to-space_spaces() {
+    local tool=${commands[spaces-tool]}
+    local -a rel spaces
+    rel=(
+        'next:Space to the right of active Space'
+        'prev:Space to the left of active Space'
+        'back:Previously active Space'
+        'first:First Space on the display'
+        'last-space:Last Space on the display'
+        'current:Currently active Space'
+    )
+    if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
+        local json line
+        json=$("$tool" list --no-windows -j 2>/dev/null)
+        while IFS= read -r line; do
+            [[ -n $line ]] && spaces+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    for disp in d.get("displays", []):
+        name = disp.get("name", "").replace(":", "\\:")
+        for s in disp.get("spaces", []):
+            shown = " [shown]" if s.get("active") else ""
+            print(f"{s[\"display_index\"]}:Space {s[\"display_index\"]} on {name} ({s[\"type\"]}, {s[\"window_count\"]} win{shown})")
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null)
+    fi
+    (( $#spaces )) && _describe -t spaces 'target Space' spaces
+    _describe -t keywords 'relative Space' rel
+}
+
+_app-to-space_layouts() {
+    local -a dynamic presets
+    dynamic=(
+        'grid:Auto balanced grid for any N windows'
+        'grid\:2x2:Explicit 2 rows by 2 columns'
+        'grid\:2x3:Explicit 2 rows by 3 columns'
+        'grid\:1x3:Explicit 1 row by 3 columns'
+        'columns:Equal side-by-side vertical columns'
+        'cols\:2:2 vertical columns'
+        'cols\:3:3 vertical columns'
+        'tri-column:3 equal vertical columns (3col)'
+        'rows:Equal stacked horizontal rows'
+        'rows\:2:2 horizontal rows'
+        'main-left:Master window left, rest stacked right'
+        'main-right:Master window right, rest stacked left'
+    )
+    presets=(
+        'maximize:Fill visible frame'
+        'center:Center on visible frame'
+        'left:Left half'
+        'right:Right half'
+        'top:Top half'
+        'bottom:Bottom half'
+        'top-left:Top-left quarter'
+        'top-right:Top-right quarter'
+        'bottom-left:Bottom-left quarter'
+        'bottom-right:Bottom-right quarter'
+        'left-third:Left third'
+        'center-third:Center third'
+        'right-third:Right third'
+        'left-two-thirds:Left two-thirds'
+        'right-two-thirds:Right two-thirds'
+    )
+    _describe -t dynamic 'dynamic layout' dynamic
+    _describe -t presets 'single-window preset' presets
+}
+
+_app-to-space_apps() {
+    local tool=${commands[window-tool]}
+    local -a items
+    items=('current:Currently frontmost application')
+    if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
+        local json line
+        json=$("$tool" running -j 2>/dev/null)
+        while IFS= read -r line; do
+            [[ -n $line ]] && items+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    for a in d.get("apps", []):
+        name = str(a.get("name", "")).replace(":", "\\:")
+        wc = a.get("window_count", 0)
+        if name:
+            print(f"{name}:{name} ({wc} win)")
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null)
+    fi
+    _describe -t apps 'application' items
+}
+
+_app-to-space_windows() {
+    local tool=${commands[spaces-tool]}
+    local -a items
+    items=('front:Frontmost window')
+    if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
+        local json line
+        json=$("$tool" windows -j 2>/dev/null)
+        while IFS= read -r line; do
+            [[ -n $line ]] && items+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    for w in d.get("windows", []):
+        wid = w.get("wid")
+        app = str(w.get("app", "")).replace(":", "\\:")
+        title = str(w.get("title", "")).replace(":", "\\:")[:40]
+        sp = w.get("space_display_index", "?")
+        if wid:
+            print(f"{wid}:{app} — {title} (Space {sp})")
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null)
+    fi
+    _describe -t windows 'window' items
+}
+
+_app-to-space_displays() {
+    local tool=${commands[spaces-tool]}
+    local -a items
+    items=('main:Main display' 'active:Active menu-bar display' 'next:Next display' 'prev:Previous display')
+    if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
+        local json line
+        json=$("$tool" list --no-windows -j 2>/dev/null)
+        while IFS= read -r line; do
+            [[ -n $line ]] && items+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    for disp in d.get("displays", []):
+        idx = disp.get("index", 0)
+        name = str(disp.get("name", "")).replace(":", "\\:")
+        print(f"{idx}:{name}")
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null)
+    fi
+    _describe -t displays 'display' items
+}
+
+_app-to-space_tx_ids() {
+    local tool=${commands[app-to-space]}
+    local -a items
+    if [[ -n $tool && $+commands[python3] -eq 1 ]]; then
+        local json line
+        json=$("$tool" history --limit 15 -j 2>/dev/null)
+        while IFS= read -r line; do
+            [[ -n $line ]] && items+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    for tx in d.get("transactions", []):
+        tid = tx.get("id", "")
+        st = "undone" if tx.get("undone") else "active"
+        lay = tx.get("layout") or "move"
+        n = len(tx.get("windows") or [])
+        if tid:
+            print(f"{tid}:[{st}] {lay} ({n} win)")
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null)
+    fi
+    (( $#items )) && _describe -t transactions 'transaction ID' items
+}
+
+_app-to-space() {
+    local -a cmds
+    cmds=(
+        'move:Move windows to a Space, follow, preserve focus, and optionally tile'
+        'undo:Revert the last (or --id) transaction'
+        'history:Inspect or clear saved undo snapshots'
+        'version:Show workflow and suite version provenance'
+        'help:Show global or per-command help'
+    )
+
+    local curcontext="$curcontext" state line
+    typeset -A opt_args
+
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'command' cmds
+        _app-to-space_spaces
+        _arguments -s \
+            '--undo[Revert the last active transaction]' \
+            '(-n --dry-run)'{-n,--dry-run}'[Preview without mutating state]' \
+            '(-j --json)'{-j,--json}'[Machine-readable single-line JSON output]' \
+            '(-v --verbose)'{-v,--verbose}'[Emit tool calls and timings to stderr]' \
+            '(-q --quiet)'{-q,--quiet}'[Suppress non-essential stdout text]' \
+            '(-V --version)'{-V,--version}'[Show workflow and suite version]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+        return
+    fi
+
+    case "$words[2]" in
+        undo|--undo)
+            _arguments -s \
+                '--id[Specific transaction ID to undo]:transaction ID:_app-to-space_tx_ids' \
+                '--no-follow[Do not switch back to origin Space]' \
+                '--no-bounds[Skip restoring pre-tile window bounds]' \
+                '--no-focus[Skip restoring focus to origin window]' \
+                '(-t --timeout)'{-t,--timeout}'[Read-back timeout in seconds]:seconds:' \
+                '(-n --dry-run)'{-n,--dry-run}'[Preview undo steps]' \
+                '(-j --json)'{-j,--json}'[Single-line JSON output]' \
+                '(-v --verbose)'{-v,--verbose}'[Diagnostics to stderr]' \
+                '(-q --quiet)'{-q,--quiet}'[Suppress non-essential output]' \
+                '(-h --help)'{-h,--help}'[Show undo help]'
+            return
+            ;;
+        history)
+            _arguments -s \
+                '--limit[Maximum transactions to show]:count:' \
+                '--clear[Clear saved transaction history]' \
+                '(-n --dry-run)'{-n,--dry-run}'[Preview without modifying state]' \
+                '(-j --json)'{-j,--json}'[Single-line JSON output]' \
+                '(-q --quiet)'{-q,--quiet}'[Print transaction IDs only]' \
+                '(-h --help)'{-h,--help}'[Show history help]'
+            return
+            ;;
+        help)
+            local -a topics=('move' 'undo' 'history')
+            _describe -t topics 'help topic' topics
+            return
+            ;;
+        move)
+            shift words
+            (( CURRENT-- ))
+            ;;
+    esac
+
+    _arguments -s \
+        '1:target Space:_app-to-space_spaces' \
+        '2::tile layout:_app-to-space_layouts' \
+        '*'{-a,--app}'[App selector (repeatable or comma-separated)]:app:_app-to-space_apps' \
+        '*'{-w,--window}'[Window selector (repeatable)]:window:_app-to-space_windows' \
+        '(-l --tile --layout)'{-l,--tile,--layout}'[Tile moved windows with layout]:layout:_app-to-space_layouts' \
+        '--from-space[Move all eligible windows from Space]:space:_app-to-space_spaces' \
+        '--all[Move all eligible desktop windows]' \
+        '--title[Filter by window title pattern]:pattern:' \
+        '--regex[Treat patterns as regular expressions]' \
+        '--stdin[Force reading targets from stdin]' \
+        '--no-stdin[Do not read targets from stdin]' \
+        '(--limit --max)'{--limit,--max}'[Cap number of tiled windows]:count:' \
+        '--gap[Outer and split tiling gap in points (default 8)]:points:' \
+        '--focused-first[Place focused window in slot 0 when tiling]' \
+        '--raise[Raise tiled windows (default)]' \
+        '--no-raise[Do not raise tiled windows]' \
+        '--follow[Switch to target Space after moving (default)]' \
+        '--no-follow[Do not switch to target Space]' \
+        '--keep-focus[Preserve focus on active window (default)]' \
+        '--no-focus[Do not restore focus after moving]' \
+        '(-d --display)'{-d,--display}'[Target display]:display:_app-to-space_displays' \
+        '(-t --timeout)'{-t,--timeout}'[Read-back timeout in seconds (default 3.0)]:seconds:' \
+        '--no-record[Do not save an undo snapshot]' \
+        '(-n --dry-run)'{-n,--dry-run}'[Preview without mutating state]' \
+        '(-j --json)'{-j,--json}'[Machine-readable single-line JSON output]' \
+        '(-v --verbose)'{-v,--verbose}'[Emit tool calls and timings to stderr]' \
+        '(-q --quiet)'{-q,--quiet}'[Suppress non-essential stdout text]' \
+        '(-V --version)'{-V,--version}'[Show workflow and suite version]' \
+        '(-h --help)'{-h,--help}'[Show help message]'
+}
+
+_app-to-space "$@"

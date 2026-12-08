@@ -1,0 +1,21 @@
+{
+  "tool": "app-to-space",
+  "controls": [
+    {
+      "name": "move-app-to-space",
+      "says": "move all windows of the frontmost app to another Space, follow it, and keep focus",
+      "phrases": ["move app to space", "send app to space", "app to space"],
+      "value": "number",
+      "values": "the Space's number on its display (1 is the leftmost)",
+      "do": ["{value}", "-j"],
+      "fragile": "uses spaces-tool's private SkyLight bridged move and Dock hotkey switch, and 'current' is whichever app is frontmost when invoked"
+    },
+    {
+      "name": "undo-app-to-space",
+      "says": "revert the last app-to-space move and tile transaction",
+      "phrases": ["undo app to space", "undo space move"],
+      "do": ["undo", "-j"],
+      "fragile": "relies on SkyLight bridged Space moves and Accessibility resize read-back for windows that are still open"
+    }
+  ]
+}

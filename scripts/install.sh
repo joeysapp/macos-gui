@@ -30,8 +30,10 @@ Options:
   -h, --help             Show this help message
 
 Description:
-  Installs individual macOS GUI tools and their zsh autocompletions.
-  Each tool remains an independent utility (no monolithic wrapper).
+  Installs individual macOS GUI tools, composed multi-tool workflows
+  (workflows/*), the read-only macos-gui suite index CLI, and their zsh
+  autocompletions. Each tool and workflow remains an independent utility
+  (no monolithic wrapper).
   Embeds suite SemVer (from VERSION), git commit SHA, and UTC build timestamp
   into compiled Swift tools that declare build provenance.
 
@@ -290,6 +292,31 @@ completions=(
     "$REPO_DIR/tools/window-tool/_window-tool:_window-tool"
 )
 
+# Composed workflows auto-discovered from workflows/<name>/<name>
+typeset -a workflows
+workflows=()
+if [[ -d "$REPO_DIR/workflows" ]]; then
+    for wf_dir in "$REPO_DIR/workflows/"*(/N); do
+        wf_name="${wf_dir:t}"
+        if [[ -f "$wf_dir/$wf_name" ]]; then
+            workflows+=("$wf_dir/$wf_name:$wf_name")
+        fi
+        if [[ -f "$wf_dir/_$wf_name" ]]; then
+            completions+=("$wf_dir/_$wf_name:_$wf_name")
+        fi
+    done
+fi
+
+# Suite index CLI (read-only discovery & status)
+typeset -a suite_bins
+suite_bins=()
+if [[ -f "$REPO_DIR/scripts/macos-gui/macos-gui" ]]; then
+    suite_bins+=("$REPO_DIR/scripts/macos-gui/macos-gui:macos-gui")
+fi
+if [[ -f "$REPO_DIR/scripts/macos-gui/_macos-gui" ]]; then
+    completions+=("$REPO_DIR/scripts/macos-gui/_macos-gui:_macos-gui")
+fi
+
 # Obsolete legacy symlinks pointing into this repo to clean up on install
 typeset -a legacy_tools
 legacy_tools=(
@@ -373,6 +400,28 @@ for entry in "${tools[@]}"; do
         install_symlink "$src" "$BIN_DIR/$name"
     fi
 done
+
+if (( ${#workflows[@]} > 0 )); then
+    print "\nWorkflows (to $BIN_DIR):"
+    for entry in "${workflows[@]}"; do
+        src="${entry%%:*}"
+        name="${entry##*:}"
+        if [[ -f "$src" || -x "$src" ]]; then
+            install_symlink "$src" "$BIN_DIR/$name"
+        fi
+    done
+fi
+
+if (( ${#suite_bins[@]} > 0 )); then
+    print "\nSuite Index (to $BIN_DIR):"
+    for entry in "${suite_bins[@]}"; do
+        src="${entry%%:*}"
+        name="${entry##*:}"
+        if [[ -f "$src" || -x "$src" ]]; then
+            install_symlink "$src" "$BIN_DIR/$name"
+        fi
+    done
+fi
 
 print "\nCompletions (to $COMP_DIR):"
 for item in "${legacy_completions[@]}"; do

@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+"""
+macos-gui - Read-only suite inventory, provenance, and discovery CLI.
+
+Lists installed primitive tools (`tools/*-tool`), composed multi-tool workflows
+(`workflows/*`), and maintenance scripts (`scripts/install.sh`), together with
+versions, build dates, completion status, and `controls.json` summaries.
+
+Honors the modular Unix philosophy: never acts as a monolithic wrapper or
+dispatcher for individual tools. Every tool and workflow remains an independent
+executable in PATH.
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+TOOL_NAME = "macos-gui"
+VERSION = "0.1.0"
+
+TOOL_META = {
+    "airplay-tool": ("media", "Bonjour AirPlay discovery, smart toggle, watchdog & display layout"),
+    "audio-tool": ("media", "CoreAudio device routing, volume/mute read-back, playback, record & metering"),
+    "background-tool": ("workspace", "Display-UUID wallpapers, solid colors, rotation & dynamic HEIC generation"),
+    "bluetooth-tool": ("media", "IOBluetooth listing, keyboard-guarded power, connect/toggle & watch streams"),
+    "display-tool": ("workspace", "CoreGraphics display inspection, mirror/extend transactions, modes & watch"),
+    "hot-corner-tool": ("workspace", "Stateless Dock triggers for Desktop, Mission Control, Exposé & Notifications"),
+    "screenshot-tool": ("workspace", "App, window, display, Space & region capture with templates, burst & piping"),
+    "spaces-tool": ("workspace", "SIP-safe Spaces listing, switching, cross-Space/display window moves & watch"),
+    "spotify-tool": ("media", "Local Apple Events Spotify control, watch/wait, HD art & --fade ducking"),
+    "window-tool": ("workspace", "Per-window/app Accessibility focus, hide/quit, resize, dynamic tile & watch"),
+}
+
+SCRIPT_META = [
+    ("scripts/install.sh", "Compile Swift tools and install binaries, workflows, and Zsh completions"),
+]
+
+
+class ExitCode:
+    OK = 0
+    FAILED = 1
+    USAGE = 2
+
+
+def handle_signal(signum, _frame):
+    sys.exit(128 + signum)
+
+
+signal.signal(signal.SIGINT, handle_signal)
+signal.signal(signal.SIGTERM, handle_signal)
+
+
+# MARK: - Paths & Provenance
+
+def repo_root():
+    # scripts/macos-gui/macos-gui -> repo root
+    return Path(__file__).resolve().parents[2]
+
+
+def default_bin_dir():
+    return Path(os.environ.get("INSTALL_BIN_DIR") or (Path.home() / ".local" / "bin")).expanduser()
+
+
+def default_comp_dir():
+    return Path(os.environ.get("INSTALL_COMP_DIR") or (Path.home() / ".zsh" / "completions")).expanduser()
+
+
+def die(msg, code=ExitCode.FAILED, as_json=False):
+    if as_json:
+        print(json.dumps({"success": False, "code": code, "error": str(msg)}, separators=(",", ":")), flush=True)
+    else:
+        sys.stderr.write(f"error: {msg}\n")
+    sys.exit(code)
+
+
+def emit_json(obj):
+    print(json.dumps(obj, separators=(",", ":")), flush=True)
+
+
+def vlog(verbose, msg):
+    if verbose:
+        sys.stderr.write(f"[{TOOL_NAME}] {msg}\n")
+
+
+def get_suite_info():
+    root = repo_root()
+    suite_ver = "0.0.0-dev"
+    vf = root / "VERSION"
+    if vf.is_file():
+        suite_ver = vf.read_text(encoding="utf-8").strip() or suite_ver
+
+    commit = "unknown"
+    dirty = False
+    commit_date = None
+    if shutil.which("git"):
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=2,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                commit = r.stdout.strip()
+            d = subprocess.run(
+                ["git", "-C", str(root), "show", "-s", "--format=%cI", "HEAD"],
+                capture_output=True, text=True, timeout=2,
+            )
+            if d.returncode == 0 and d.stdout.strip():
+                commit_date = d.stdout.strip()
+            s = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain"],
+                capture_output=True, text=True, timeout=2,
+            )
+            if s.returncode == 0 and s.stdout.strip():
+                dirty = True
+        except Exception:
+            pass
+
+    return {
+        "name": TOOL_NAME,
+        "version": VERSION,
+        "suite": "macos-gui",
+        "suite_version": suite_ver,
+        "commit": commit,
+        "dirty": dirty,
+        "commit_date": commit_date,
+        "repo_dir": str(root),
+    }
+
+
+def read_readme_summary(readme_path):
+    if not readme_path.is_file():
+        return ""
+    try:
+        for line in readme_path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.startswith("# "):
+                # Strip `# `name` — ` prefix if present
+                s = s[2:].strip()
+                if " — " in s:
+                    return s.split(" — ", 1)[1].strip()
+                if " - " in s:
+                    return s.split(" - ", 1)[1].strip()
+                return s
+    except Exception:
+        pass
+    return ""
+
+
+def read_controls(controls_path):
+    if not controls_path.is_file():
+        return []
+    try:
+        data = json.loads(controls_path.read_text(encoding="utf-8"))
+        return [c.get("name") for c in data.get("controls", []) if isinstance(c, dict) and c.get("name")]
+    except Exception:
+        return []
+
+
+def probe_binary_version(exe_path, verbose=False):
+    """Run `<exe> -V -j` with short timeout; gracefully parse JSON or plain text."""
+    info = {
+        "version": None,
+        "suite_version": None,
+        "commit": None,
+        "dirty": None,
+        "built_at": None,
+        "composes": None,
+        "summary": None,
+    }
+    if not (exe_path.is_file() and os.access(exe_path, os.X_OK)):
+        return info
+    try:
+        r = subprocess.run(
+            [str(exe_path), "-V", "-j"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        out = r.stdout.strip()
+        if r.returncode == 0 and out:
+            try:
+                data = json.loads(out)
+                if isinstance(data, dict):
+                    for k in info:
+                        if k in data:
+                            info[k] = data[k]
+                    return info
+            except json.JSONDecodeError:
+                # Plain text fallback like `airplay-tool 0.4.0`
+                m = re.search(r"\b(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\b", out)
+                if m:
+                    info["version"] = m.group(1)
+    except Exception as e:
+        vlog(verbose, f"probe failed for {exe_path.name}: {e}")
+    return info
+
+
+def is_script_file(path):
+    if not path.is_file():
+        return False
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"#!"
+    except Exception:
+        return False
+
+
+def format_built_short(built_at, is_script, mtime=None):
+    if built_at:
+        # 2026-12-08T00:07:10Z -> 2026-12-08 00:07Z
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})", str(built_at))
+        if m:
+            return f"{m.group(1)} {m.group(2)}Z"
+        return str(built_at)
+    if is_script:
+        return "script"
+    if mtime is not None:
+        return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(mtime))
+    return "-"
+
+
+def inspect_entry(kind, name, entry_dir, bin_dir, comp_dir, probe=True, verbose=False):
+    exe_path = entry_dir / name
+    comp_src = entry_dir / f"_{name}"
+    readme = entry_dir / "README.md"
+    check_sh = entry_dir / "check.sh"
+    controls_path = entry_dir / "controls.json"
+    swift_src = entry_dir / f"{name}.swift"
+
+    bin_link = bin_dir / name
+    comp_link = comp_dir / f"_{name}"
+
+    exists_exe = exe_path.is_file() and os.access(exe_path, os.X_OK)
+    script_flag = is_script_file(exe_path) if exists_exe else False
+    mtime = exe_path.stat().st_mtime if exists_exe else None
+
+    if bin_link.is_symlink():
+        try:
+            target = Path(os.readlink(bin_link))
+            if not target.is_absolute():
+                target = (bin_link.parent / target).resolve()
+            if target.resolve() == exe_path.resolve() and exists_exe:
+                status = "installed"
+            elif not target.exists():
+                status = "broken"
+            else:
+                status = "other-link"
+        except Exception:
+            status = "other-link"
+    elif bin_link.exists():
+        status = "other-file"
+    elif exists_exe:
+        status = "built"
+    else:
+        status = "unbuilt"
+
+    comp_installed = False
+    if comp_link.is_symlink() and comp_src.is_file():
+        try:
+            ct = Path(os.readlink(comp_link))
+            if not ct.is_absolute():
+                ct = (comp_link.parent / ct).resolve()
+            comp_installed = ct.resolve() == comp_src.resolve()
+        except Exception:
+            comp_installed = False
+
+    probed = probe_binary_version(exe_path, verbose=verbose) if (probe and exists_exe) else {}
+
+    domain = None
+    desc = ""
+    if kind == "tool" and name in TOOL_META:
+        domain, desc = TOOL_META[name]
+    elif kind == "workflow":
+        domain = "workflow"
+        desc = probed.get("summary") or read_readme_summary(readme)
+    if not desc:
+        desc = read_readme_summary(readme)
+
+    controls = read_controls(controls_path)
+
+    return {
+        "name": name,
+        "kind": kind,
+        "domain": domain,
+        "status": status,
+        "installed": status == "installed",
+        "runtime": "script" if script_flag else ("swift" if swift_src.is_file() else "binary"),
+        "version": probed.get("version"),
+        "suite_version": probed.get("suite_version"),
+        "commit": probed.get("commit"),
+        "dirty": probed.get("dirty"),
+        "built_at": probed.get("built_at"),
+        "built_label": format_built_short(probed.get("built_at"), script_flag, mtime),
+        "composes": probed.get("composes") or [],
+        "description": desc,
+        "source_path": str(exe_path),
+        "bin_path": str(bin_link),
+        "completion_installed": comp_installed,
+        "completion_path": str(comp_src) if comp_src.is_file() else None,
+        "controls": controls,
+        "check_script": str(check_sh) if check_sh.is_file() else None,
+        "readme": str(readme) if readme.is_file() else None,
+    }
+
+
+def collect_inventory(bin_dir, comp_dir, probe=True, verbose=False):
+    root = repo_root()
+    tools_dir = root / "tools"
+    workflows_dir = root / "workflows"
+
+    tasks = []
+    if tools_dir.is_dir():
+        for d in sorted(tools_dir.iterdir()):
+            if not d.is_dir() or not d.name.endswith("-tool"):
+                continue
+            # Skip archive/prototype dirs without a matching executable or swift source
+            exe = d / d.name
+            swift = d / f"{d.name}.swift"
+            if not exe.exists() and not swift.exists():
+                continue
+            tasks.append(("tool", d.name, d))
+
+    if workflows_dir.is_dir():
+        for d in sorted(workflows_dir.iterdir()):
+            if not d.is_dir() or d.name.startswith("."):
+                continue
+            exe = d / d.name
+            if exe.is_file():
+                tasks.append(("workflow", d.name, d))
+
+    tools = []
+    workflows = []
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(tasks)))) as pool:
+        futures = [
+            pool.submit(inspect_entry, kind, name, d, bin_dir, comp_dir, probe, verbose)
+            for (kind, name, d) in tasks
+        ]
+        for fut in futures:
+            item = fut.result()
+            if item["kind"] == "tool":
+                tools.append(item)
+            else:
+                workflows.append(item)
+
+    tools.sort(key=lambda x: x["name"])
+    workflows.sort(key=lambda x: x["name"])
+
+    scripts = []
+    for rel, desc in SCRIPT_META:
+        p = root / rel
+        if p.exists():
+            scripts.append({
+                "path": rel,
+                "abs_path": str(p),
+                "executable": os.access(p, os.X_OK),
+                "description": desc,
+            })
+
+    # Include self status
+    self_bin = bin_dir / TOOL_NAME
+    self_installed = False
+    if self_bin.is_symlink():
+        try:
+            self_installed = Path(os.readlink(self_bin)).resolve() == Path(__file__).resolve()
+        except Exception:
+            pass
+
+    return {
+        "suite": get_suite_info(),
+        "paths": {
+            "bin_dir": str(bin_dir),
+            "comp_dir": str(comp_dir),
+            "self_installed": self_installed,
+        },
+        "tools": tools,
+        "workflows": workflows,
+        "scripts": scripts,
+    }
+
+
+# MARK: - Human Formatting
+
+def print_table_tools(tools):
+    if not tools:
+        print("  (none)")
+        return
+    name_w = max(14, max(len(t["name"]) for t in tools))
+    stat_w = max(9, max(len(t["status"]) for t in tools))
+    ver_w = max(7, max(len(t["version"] or "-") for t in tools))
+    built_w = max(16, max(len(t["built_label"] or "-") for t in tools))
+    print(f"  {'NAME':<{name_w}}  {'STATUS':<{stat_w}}  {'VERSION':<{ver_w}}  {'BUILT':<{built_w}}  DESCRIPTION")
+    for t in tools:
+        ver = t["version"] or "-"
+        built = t["built_label"] or "-"
+        print(f"  {t['name']:<{name_w}}  {t['status']:<{stat_w}}  {ver:<{ver_w}}  {built:<{built_w}}  {t['description']}")
+
+
+def print_table_workflows(workflows):
+    if not workflows:
+        print("  (none)")
+        return
+    name_w = max(14, max(len(w["name"]) for w in workflows))
+    stat_w = max(9, max(len(w["status"]) for w in workflows))
+    ver_w = max(7, max(len(w["version"] or "-") for w in workflows))
+    comp_strs = [", ".join(w["composes"]) if w["composes"] else "-" for w in workflows]
+    comp_w = max(16, max(len(s) for s in comp_strs))
+    print(f"  {'NAME':<{name_w}}  {'STATUS':<{stat_w}}  {'VERSION':<{ver_w}}  {'COMPOSES':<{comp_w}}  DESCRIPTION")
+    for w, cs in zip(workflows, comp_strs):
+        ver = w["version"] or "-"
+        print(f"  {w['name']:<{name_w}}  {w['status']:<{stat_w}}  {ver:<{ver_w}}  {cs:<{comp_w}}  {w['description']}")
+
+
+def print_table_scripts(scripts):
+    if not scripts:
+        print("  (none)")
+        return
+    path_w = max(18, max(len(s["path"]) for s in scripts))
+    print(f"  {'PATH':<{path_w}}  DESCRIPTION")
+    for s in scripts:
+        print(f"  {s['path']:<{path_w}}  {s['description']}")
+
+
+def print_overview(inv, section=None, quiet=False):
+    if quiet:
+        if section in (None, "tools"):
+            for t in inv["tools"]:
+                print(t["name"])
+        if section in (None, "workflows"):
+            for w in inv["workflows"]:
+                print(w["name"])
+        if section == "scripts":
+            for s in inv["scripts"]:
+                print(s["path"])
+        return
+
+    s = inv["suite"]
+    dirty_tag = "-dirty" if s["dirty"] else ""
+    if section is None:
+        print(f"macos-gui {s['suite_version']}+{s['commit']}{dirty_tag}  ({s['repo_dir']})")
+        print(f"bin: {inv['paths']['bin_dir']}  |  completions: {inv['paths']['comp_dir']}")
+        print()
+
+    if section in (None, "tools"):
+        installed_cnt = sum(1 for t in inv["tools"] if t["installed"])
+        print(f"Tools ({installed_cnt}/{len(inv['tools'])} installed):")
+        print_table_tools(inv["tools"])
+        if section is None:
+            print()
+
+    if section in (None, "workflows"):
+        installed_cnt = sum(1 for w in inv["workflows"] if w["installed"])
+        print(f"Workflows / Composed Tools ({installed_cnt}/{len(inv['workflows'])} installed):")
+        print_table_workflows(inv["workflows"])
+        if section is None:
+            print()
+
+    if section in (None, "scripts"):
+        print(f"Scripts ({len(inv['scripts'])}):")
+        print_table_scripts(inv["scripts"])
+
+
+def print_info_detail(item):
+    print(f"{item['name']} ({item['kind']}, {item['runtime']})")
+    print(f"  status:      {item['status']} (bin: {item['bin_path']})")
+    print(f"  source:      {item['source_path']}")
+    print(f"  version:     {item['version'] or '-'}")
+    if item.get("suite_version"):
+        dirty = "-dirty" if item.get("dirty") else ""
+        print(f"  provenance:  macos-gui {item['suite_version']}+{item.get('commit') or '?'}{dirty} (built: {item.get('built_at') or item['built_label']})")
+    if item["composes"]:
+        print(f"  composes:    {', '.join(item['composes'])}")
+    print(f"  completion:  {'installed' if item['completion_installed'] else 'not installed'} ({item['completion_path'] or 'none'})")
+    if item["controls"]:
+        print(f"  controls:    {', '.join(item['controls'])}")
+    if item["check_script"]:
+        print(f"  tests:       {item['check_script']}")
+    if item["readme"]:
+        print(f"  docs:        {item['readme']}")
+    if item["description"]:
+        print(f"  summary:     {item['description']}")
+
+
+# MARK: - Help
+
+def print_global_help():
+    print(f"""{TOOL_NAME} - read-only macos-gui suite index, status & provenance CLI
+
+Displays installed primitive tools (`tools/*-tool`), composed multi-tool
+workflows (`workflows/*`), and maintenance scripts (`scripts/install.sh`) with
+versions, build dates, and completion status.
+
+Each tool and workflow is an independent binary in PATH (invoke them directly,
+e.g. `spaces-tool`, `window-tool`, `app-to-space`).
+
+Usage:
+  {TOOL_NAME} [command] [options]
+
+Commands:
+  list, status     Show full suite overview: tools, workflows, and scripts (default)
+  tools            List primitive `*-tool` utilities with version & build provenance
+  workflows        List composed multi-tool workflows and their dependencies
+  scripts          List maintenance scripts (e.g. `scripts/install.sh`)
+  info <name>      Show detailed metadata, paths, controls & docs for one tool/workflow
+  version          Show suite SemVer and git provenance
+  help [command]   Show global or per-command help
+
+Options:
+  --bin-dir <dir>    Directory to check for installed binaries (default: ~/.local/bin)
+  --comp-dir <dir>   Directory to check for Zsh completions (default: ~/.zsh/completions)
+  --no-probe         Skip running `<tool> -V -j` (faster; omits embedded build dates)
+  -j, --json         Machine-readable single-line JSON on stdout
+  -q, --quiet        Terse output (names/paths only, one per line)
+  -v, --verbose      Emit diagnostics to stderr
+  -V, --version      Show suite version provenance
+  -h, --help         Show this help message
+
+Exit Codes:
+  0  Success
+  1  Failed (item not found for `info`)
+  2  Usage error (unknown command or option)
+
+Examples:
+  {TOOL_NAME}
+  {TOOL_NAME} -j | jq '.workflows[] | {{name, version, composes}}'
+  {TOOL_NAME} tools -q
+  {TOOL_NAME} workflows
+  {TOOL_NAME} info app-to-space
+  {TOOL_NAME} -V -j""")
+
+
+def print_subcommand_help(sub):
+    if sub in ("list", "status"):
+        print(f"Usage: {TOOL_NAME} [list|status] [--bin-dir <dir>] [--comp-dir <dir>] [--no-probe] [-j|-q]")
+    elif sub in ("tools", "workflows", "scripts"):
+        print(f"Usage: {TOOL_NAME} {sub} [--bin-dir <dir>] [--comp-dir <dir>] [--no-probe] [-j|-q]")
+    elif sub == "info":
+        print(f"Usage: {TOOL_NAME} info <tool-or-workflow-name> [--bin-dir <dir>] [--comp-dir <dir>] [-j]")
+    else:
+        print_global_help()
+
+
+# MARK: - CLI Parsing & Entrypoint
+
+def parse_args(argv):
+    opts = {
+        "cmd": None,
+        "target": None,
+        "bin_dir": default_bin_dir(),
+        "comp_dir": default_comp_dir(),
+        "probe": True,
+        "json": False,
+        "quiet": False,
+        "verbose": False,
+        "help": False,
+        "help_target": None,
+        "version": False,
+    }
+
+    for a in argv:
+        if a in ("-j", "--json") or (a.startswith("-") and not a.startswith("--") and "j" in a[1:]):
+            opts["json"] = True
+
+    positionals = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg.startswith("--") and "=" in arg:
+            flag, val = arg.split("=", 1)
+            argv = argv[:i] + [flag, val] + argv[i + 1:]
+            arg = flag
+
+        if arg in ("-h", "--help"):
+            opts["help"] = True
+        elif arg in ("-V", "--version"):
+            opts["version"] = True
+        elif arg in ("-j", "--json"):
+            opts["json"] = True
+        elif arg in ("-q", "--quiet"):
+            opts["quiet"] = True
+        elif arg in ("-v", "--verbose"):
+            opts["verbose"] = True
+        elif arg == "--no-probe":
+            opts["probe"] = False
+        elif arg == "--bin-dir":
+            if i + 1 >= len(argv):
+                die("option '--bin-dir' requires a directory", ExitCode.USAGE, opts["json"])
+            opts["bin_dir"] = Path(argv[i + 1]).expanduser()
+            i += 1
+        elif arg == "--comp-dir":
+            if i + 1 >= len(argv):
+                die("option '--comp-dir' requires a directory", ExitCode.USAGE, opts["json"])
+            opts["comp_dir"] = Path(argv[i + 1]).expanduser()
+            i += 1
+        elif arg.startswith("-") and len(arg) > 2 and not arg.startswith("--"):
+            for ch in arg[1:]:
+                if ch == "h":
+                    opts["help"] = True
+                elif ch == "V":
+                    opts["version"] = True
+                elif ch == "j":
+                    opts["json"] = True
+                elif ch == "q":
+                    opts["quiet"] = True
+                elif ch == "v":
+                    opts["verbose"] = True
+                else:
+                    die(f"unknown option '-{ch}' in '{arg}'", ExitCode.USAGE, opts["json"])
+        elif arg.startswith("-"):
+            die(f"unknown option '{arg}'", ExitCode.USAGE, opts["json"])
+        else:
+            positionals.append(arg)
+        i += 1
+
+    if positionals:
+        cmd = positionals.pop(0)
+        if cmd == "help":
+            opts["help"] = True
+            if positionals:
+                opts["help_target"] = positionals[0]
+            return opts
+        if cmd == "version":
+            opts["version"] = True
+            return opts
+        if cmd not in ("list", "status", "tools", "workflows", "scripts", "info"):
+            die(f"unknown command '{cmd}' (try `{TOOL_NAME} --help`)", ExitCode.USAGE, opts["json"])
+        opts["cmd"] = cmd
+    else:
+        opts["cmd"] = "list"
+
+    if opts["help"]:
+        if opts["cmd"] != "list":
+            opts["help_target"] = opts["cmd"]
+        return opts
+
+    if opts["version"]:
+        return opts
+
+    if opts["cmd"] == "info":
+        if not positionals:
+            die("missing <name> for `info` (try `macos-gui info app-to-space`)", ExitCode.USAGE, opts["json"])
+        if len(positionals) > 1:
+            die(f"unexpected argument '{positionals[1]}'", ExitCode.USAGE, opts["json"])
+        opts["target"] = positionals[0]
+    elif positionals:
+        die(f"unexpected argument '{positionals[0]}'", ExitCode.USAGE, opts["json"])
+
+    return opts
+
+
+def main():
+    opts = parse_args(sys.argv[1:])
+
+    if opts["help"]:
+        if opts["help_target"]:
+            print_subcommand_help(opts["help_target"])
+        else:
+            print_global_help()
+        sys.exit(ExitCode.OK)
+
+    if opts["version"]:
+        s = get_suite_info()
+        if opts["json"]:
+            emit_json(s)
+        else:
+            dirty = "-dirty" if s["dirty"] else ""
+            print(f"{s['name']} {s['version']} (macos-gui {s['suite_version']}+{s['commit']}{dirty})")
+        sys.exit(ExitCode.OK)
+
+    inv = collect_inventory(
+        opts["bin_dir"], opts["comp_dir"],
+        probe=opts["probe"], verbose=opts["verbose"],
+    )
+
+    cmd = opts["cmd"]
+    if cmd in ("list", "status"):
+        if opts["json"]:
+            emit_json(inv)
+        else:
+            print_overview(inv, section=None, quiet=opts["quiet"])
+    elif cmd in ("tools", "workflows", "scripts"):
+        if opts["json"]:
+            emit_json({"suite": inv["suite"], "paths": inv["paths"], cmd: inv[cmd]})
+        else:
+            print_overview(inv, section=cmd, quiet=opts["quiet"])
+    elif cmd == "info":
+        all_items = {x["name"]: x for x in inv["tools"] + inv["workflows"]}
+        item = all_items.get(opts["target"])
+        if not item:
+            die(f"no tool or workflow named '{opts['target']}'", ExitCode.FAILED, opts["json"])
+        if opts["json"]:
+            emit_json(item)
+        else:
+            print_info_detail(item)
+
+
+if __name__ == "__main__":
+    main()

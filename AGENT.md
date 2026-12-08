@@ -8,7 +8,12 @@ This document serves as the primary operational manual, design philosophy, and r
 
 The suite provides lightweight, native, scriptable CLI utilities for macOS system management, screen mirroring, audio/display hardware routing, and workspace automation.
 
-- **Modular Unix Philosophy**: Every tool is an independent, single-purpose executable (e.g. `airplay-tool`, `audio-tool`, `background-tool`, `bluetooth-tool`, `display-tool`, `hot-corner-tool`, `screenshot-tool`, `spaces-tool`, `spotify-tool`, `window-tool`). Never create a monolithic wrapper that forces tools into an all-in-one executable.
+- **Modular Unix Philosophy**: Every tool is an independent, single-purpose executable (e.g. `airplay-tool`, `audio-tool`, `background-tool`, `bluetooth-tool`, `display-tool`, `hot-corner-tool`, `screenshot-tool`, `spaces-tool`, `spotify-tool`, `window-tool`). Never create a monolithic wrapper that forces tools into an all-in-one executable. The read-only [`macos-gui`](scripts/macos-gui/README.md) CLI serves strictly as a suite discovery/provenance index (`list`, `tools`, `workflows`, `scripts`, `info`), never as a command dispatcher.
+- **Composed Multi-Tool Workflows (`workflows/<name>/`)**: When a recurring multi-step, stateful, or multi-tool pipeline benefits from real flag parsing, stdin piping, structured JSON output, undo/state tracking, Zsh completions, and regression tests, promote it from an ad-hoc shell snippet into a first-class standalone executable under `workflows/<name>/` (peer to `tools/`):
+  - Directory layout: `workflows/<name>/<name>` (executable, typically stdlib Python 3 so it is shell-agnostic with zero external `jq` dependency), `_<name>` (dynamic Zsh completion), `README.md`, `check.sh`, and optional `controls.json`.
+  - Must obey the full suite CLI contract (`-h/--help`, `-j/--json`, `-v/--verbose`, `-q/--quiet`, `-V/--version` with `"kind":"workflow"` and `"composes":[...]`, `-n/--dry-run`, exit codes `0..4`, and XDG state under `~/.local/state/macos-gui/`).
+  - Auto-discovered by both `scripts/install.sh` (symlinked into `~/.local/bin` and `~/.zsh/completions`) and `macos-gui workflows`.
+  - First flagship instance: [`workflows/app-to-space`](workflows/app-to-space/README.md) (`spaces-tool` + `window-tool` with multi-app/stdin piping and stateful `--undo`).
 - **Symbiotic Composition & Cross-Tool Interoperability (applies to `*`)**: Independence does not mean isolation. Every tool in `macos-gui` MUST be designed, implemented, and documented with an explicit eye toward **complementary and symbiotic behaviors** across the suite—recognizing where one tool's events, coordinates, or state transitions naturally drive another:
   - *Design for handoffs*: Emit stable identifiers (`wid`, `space_index`, `uuid`, `uri`, `device.name`, `event`) in single-line JSON / NDJSON streams and accept them cleanly on input so tools compose without fragile text parsing.
   - *Respect ownership boundaries*: Rather than duplicating another tool's domain (e.g. `spotify-tool` controls Spotify's internal volume while `audio-tool` owns macOS/DAC hardware routing; `screenshot-tool --space` delegates switching to `spaces-tool`; `airplay-tool --mode` delegates layout to `display-tool`), compose via clean subprocess calls, shell pipelines, or `controls.json`.
@@ -112,7 +117,7 @@ Persistent data follows XDG specifications and macOS conventions, honoring envir
 
 ## 5. Installation & Safety Rules
 
-- The 10 standardized suite tools (`airplay-tool`, `audio-tool`, `background-tool`, `bluetooth-tool`, `display-tool`, `hot-corner-tool`, `screenshot-tool`, `spaces-tool`, `spotify-tool`, `window-tool`) and their completions are installed via [`scripts/install.sh`](scripts/install.sh).
+- The 10 standardized suite tools (`airplay-tool`, `audio-tool`, `background-tool`, `bluetooth-tool`, `display-tool`, `hot-corner-tool`, `screenshot-tool`, `spaces-tool`, `spotify-tool`, `window-tool`), all composed workflows in `workflows/*` (e.g. `app-to-space`), the read-only `macos-gui` suite index CLI (`scripts/macos-gui`), and their completions are installed via [`scripts/install.sh`](scripts/install.sh).
 - **Clean Installation**: `install.sh` automatically cleans up obsolete legacy symlinks (`airplay`, `airplay_connect`, `audio`, `bluetooth`, `background_set`, `background-set`, `display_ctl`, `clipboard-network`).
 - **In-Use Guard**: `install.sh` refuses (exit 3) if any tool in the suite is actively running (e.g. background watch daemon or audio stream) to prevent in-place binary overwrite corruption during Swift compilation. Use `--force` to bypass when intended.
 - **Dry Run**: `scripts/install.sh --dry-run` previews all symlink, cleanup, and compilation actions without modifying disk.
@@ -130,7 +135,7 @@ Persistent data follows XDG specifications and macOS conventions, honoring envir
 - **Branching & Worktrees**:
   - Builds and feature work should take place in dedicated working branches or worktrees to prevent workspace distraction and conflicts.
 - **Testing & Verification**:
-  - Never commit regressions without verifying against existing test suites (`tools/*/check.sh`, including `airplay-tool`, `audio-tool`, `background-tool`, `display-tool`, `hot-corner-tool`, `screenshot-tool`, `spaces-tool`, `spotify-tool`, and `window-tool`).
+  - Never commit regressions without verifying against existing test suites (`tools/*/check.sh`, `workflows/*/check.sh`, and `scripts/macos-gui/check.sh`).
 
 ---
 
