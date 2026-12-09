@@ -1,6 +1,6 @@
 # macos-gui
 
-Lightweight, native, scriptable CLI utilities bridging shell workflows and macOS's GUI layer (Spaces, windows, displays, wallpapers, screenshots, workspace triggers, AirPlay, Bluetooth, CoreAudio, and local Spotify playback).
+Lightweight, native, scriptable CLI utilities bridging shell workflows and macOS's GUI layer (Spaces, windows, displays, wallpapers, screenshots, workspace triggers, system defaults, AirPlay, Bluetooth, CoreAudio, and local Spotify playback).
 
 Every tool is an independent, single-purpose executable adhering to a shared CLI contract — and intentionally engineered for **symbiotic cross-tool composition** via stable JSON/NDJSON schemas, shared wildcard/regex selectors, exit codes, and `controls.json` manifests:
 - **Universal flags**: `-h/--help` (global & per-subcommand), `-j/--json` (`jq`-ready single-line JSON / NDJSON streams), `-v/--verbose` (stderr diagnostics), `-q/--quiet`, and `-V/--version` (suite SemVer + commit + UTC build timestamp).
@@ -33,6 +33,12 @@ Wireless screen/audio routing, CoreAudio hardware I/O, and local media playback 
 - [`audio-tool`](tools/audio-tool/README.md): CoreAudio device listing (incl. USB interfaces), default/volume/mute read-back transactions, direct IOProc playback, crash-safe WAV recording, dBFS metering, and device watching.
 - [`spotify-tool`](tools/spotify-tool/README.md): Local Apple Events Spotify controller with full `Spotify.sdef` coverage, zero-CPU `DistributedNotificationCenter` `watch`/`wait`, URL↔URI normalization (preserving collaborative `?s=`/`?pt=` share params), `<track-id|1..N> in <playlist|album>` targeted playback, HD artwork URLs, smooth `--fade` volume ducking, and complete `controls.json`.
 
+### System & Preferences
+
+Structured, diffable macOS preference management with exact CoreFoundation type fidelity and automatic rollback:
+
+- [`defaults-tool`](tools/defaults-tool/README.md): Read-back-verified `CFPreferences` & `.plist` CLI (`domains`, `get`, `set`, `toggle`, `delete`, `search`, `export`, `diff`, `audit`/`check`, `apply`/`sync`, `snapshot`, `rollback`, `watch`/`tail`, `logs`, `alias`, `reload`) with lossless typed JSON manifests, stdin piping, automatic pre-apply snapshots, live key-level change streaming, and `cfprefsd` Unified Log queries.
+
 ### Composed Multi-Tool Workflows (`workflows/`)
 
 First-class, shell-agnostic executables in `workflows/<name>/` that chain multiple primitive `*-tool` utilities with state tracking, stdin piping, structured `-j` JSON, dynamic Zsh completions, and regression tests — installed into `~/.local/bin` alongside the core tools via `scripts/install.sh`:
@@ -45,7 +51,7 @@ First-class, shell-agnostic executables in `workflows/<name>/` that chain multip
 
 ### Partials, Archive & Roadmap
 
-- [`application-tools`](tools/application-tools/README.md): Post-graduation roadmap for macOS app-layer tooling (`defaults-tool`, Launch Services default handlers, TCC diagnostics); runtime window levers graduated to [`window-tool`](tools/window-tool/README.md).
+- [`application-tools`](tools/application-tools/README.md): Post-graduation roadmap for macOS app-layer tooling (Launch Services default handlers `app-tool`, TCC privacy diagnostics); runtime window levers graduated to [`window-tool`](tools/window-tool/README.md) and preference management graduated to [`defaults-tool`](tools/defaults-tool/README.md).
 - [`automation-tool`](tools/automation-tool/README.md): Archived Python OCR/Quartz prototypes and decomposition notes (`ocr-tool` / `input-tool`).
 - [`osascript-tools`](tools/osascript-tools/README.md): Archived Spotify AppleScript reference (`Spotify-sdef-tool.osascript`); graduated to [`spotify-tool`](tools/spotify-tool/README.md).
 
@@ -106,28 +112,36 @@ window-tool unhide all
 
 # 9. Clean desktop/wallpaper capture without minimizing windows (hot-corner-tool + screenshot-tool)
 hot-corner-tool desktop -q && sleep 0.5 && screenshot-tool -s -o ~/Desktop/clean_desk.png --force && hot-corner-tool desktop -q
+
+# 10. Clean demo prep & macOS defaults audit/sync with automatic rollback (defaults-tool + screenshot-tool)
+defaults-tool snapshot save dock finder --name pre-demo && \
+  defaults-tool set dock autohide true --restart -q && \
+  screenshot-tool -S 1 -o ~/Desktop/demo.png --force && \
+  defaults-tool rollback latest --restart -q
+defaults-tool export dock finder -k autohide -k orientation -k AppleShowAllFiles -o ~/dotfiles/macos.json
+defaults-tool audit ~/dotfiles/macos.json && defaults-tool watch --once -j
 ```
 
 ### Audio, Wireless & Media
 
 ```zsh
-# 10. Auto-pause Spotify when Bluetooth headphones disconnect (bluetooth-tool + spotify-tool)
+# 11. Auto-pause Spotify when Bluetooth headphones disconnect (bluetooth-tool + spotify-tool)
 bluetooth-tool watch -j | jq -r --unbuffered 'select(.event=="disconnected") | .device.name' | \
   while read -r _; do spotify-tool pause -q; done
 
-# 11. Auto-pause Spotify whenever Zoom or FaceTime launches (window-tool watch + spotify-tool)
+# 12. Auto-pause Spotify whenever Zoom or FaceTime launches (window-tool watch + spotify-tool)
 window-tool watch -j | jq -r --unbuffered 'select(.event=="app_launched" and (.app=="zoom.us" or .app=="FaceTime")) | .app' | \
   while read -r _; do spotify-tool pause -q; done
 
-# 12. Smoothly duck Spotify while recording with audio-tool, then restore exact prior volume
+# 13. Smoothly duck Spotify while recording with audio-tool, then restore exact prior volume
 OLD_VOL="$(spotify-tool volume -j | jq -r '.player.volume')"
 spotify-tool volume 12 --fade 1s && audio-tool record --from "MacBook" -s 15 -o take.wav && spotify-tool volume "$OLD_VOL" --fade 1s
 
-# 13. Cinema / AirPlay mode: pause music, connect TV in extended mode, throw Safari fullscreen onto external display
+# 14. Cinema / AirPlay mode: pause music, connect TV in extended mode, throw Safari fullscreen onto external display
 spotify-tool pause -q && airplay-tool start tv --mode extend && \
   spaces-tool move Safari external --position maximize --raise
 
-# 14. Jump to Spotify's Space, play track #3 of a saved playlist, or set current HD album cover as wallpaper
+# 15. Jump to Spotify's Space, play track #3 of a saved playlist, or set current HD album cover as wallpaper
 spaces-tool switch "$(spaces-tool windows --app Spotify -j | jq -r '.windows[0].space_index')"
 spotify-tool play "3 in focus"
 curl -sL "$(spotify-tool track -j | jq -r '.track.artwork_url_hd')" -o /tmp/cover.jpg && background-tool set /tmp/cover.jpg
@@ -191,6 +205,7 @@ autoload -Uz compinit && compinit
   ./tools/hot-corner-tool/check.sh
   ./tools/airplay-tool/check.sh
   ./tools/audio-tool/check.sh
+  ./tools/defaults-tool/check.sh
   ./tools/spotify-tool/check.sh
   ./workflows/app-to-space/check.sh
   ./scripts/macos-gui/check.sh

@@ -149,6 +149,8 @@ compile_tools() {
     local bt_src="$REPO_DIR/tools/bluetooth-tool/bluetooth-tool.swift"
     local bt_bin="$REPO_DIR/tools/bluetooth-tool/bluetooth-tool"
     local bt_plist="$REPO_DIR/tools/bluetooth-tool/Info.plist"
+    local def_src="$REPO_DIR/tools/defaults-tool/defaults-tool.swift"
+    local def_bin="$REPO_DIR/tools/defaults-tool/defaults-tool"
     local au_src="$REPO_DIR/tools/audio-tool/audio-tool.swift"
     local au_bin="$REPO_DIR/tools/audio-tool/audio-tool"
     local au_plist="$REPO_DIR/tools/audio-tool/Info.plist"
@@ -174,6 +176,13 @@ compile_tools() {
             print "🔨 Compiling native hot-corner-tool..."
             if (( ! DRY_RUN )); then
                 swiftc -module-cache-path /tmp/mcache -O "$hc_src" -o "$hc_bin" \
+                    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __build_info -Xlinker "$BUILD_INFO_JSON"
+            fi
+        fi
+        if [[ -f "$def_src" ]] && needs_build "$def_src" "$def_bin"; then
+            print "🔨 Compiling native defaults-tool..."
+            if (( ! DRY_RUN )); then
+                swiftc -module-cache-path /tmp/mcache -O "$def_src" -o "$def_bin" \
                     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __build_info -Xlinker "$BUILD_INFO_JSON"
             fi
         fi
@@ -269,6 +278,7 @@ tools=(
     "$REPO_DIR/tools/audio-tool/audio-tool:audio-tool"
     "$REPO_DIR/tools/background-tool/background-tool:background-tool"
     "$REPO_DIR/tools/bluetooth-tool/bluetooth-tool:bluetooth-tool"
+    "$REPO_DIR/tools/defaults-tool/defaults-tool:defaults-tool"
     "$REPO_DIR/tools/display-tool/display-tool:display-tool"
     "$REPO_DIR/tools/hot-corner-tool/hot-corner-tool:hot-corner-tool"
     "$REPO_DIR/tools/screenshot-tool/screenshot-tool:screenshot-tool"
@@ -284,6 +294,7 @@ completions=(
     "$REPO_DIR/tools/audio-tool/_audio-tool:_audio-tool"
     "$REPO_DIR/tools/background-tool/_background-tool:_background-tool"
     "$REPO_DIR/tools/bluetooth-tool/_bluetooth-tool:_bluetooth-tool"
+    "$REPO_DIR/tools/defaults-tool/_defaults-tool:_defaults-tool"
     "$REPO_DIR/tools/display-tool/_display-tool:_display-tool"
     "$REPO_DIR/tools/hot-corner-tool/_hot-corner-tool:_hot-corner-tool"
     "$REPO_DIR/tools/screenshot-tool/_screenshot-tool:_screenshot-tool"

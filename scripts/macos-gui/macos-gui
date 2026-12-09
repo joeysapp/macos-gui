@@ -30,6 +30,7 @@ TOOL_META = {
     "audio-tool": ("media", "CoreAudio device routing, volume/mute read-back, playback, record & metering"),
     "background-tool": ("workspace", "Display-UUID wallpapers, solid colors, rotation & dynamic HEIC generation"),
     "bluetooth-tool": ("media", "IOBluetooth listing, keyboard-guarded power, connect/toggle & watch streams"),
+    "defaults-tool": ("system", "CFPreferences/plist read-back writes, manifests, audit, snapshots, watch & logs"),
     "display-tool": ("workspace", "CoreGraphics display inspection, mirror/extend transactions, modes & watch"),
     "hot-corner-tool": ("workspace", "Stateless Dock triggers for Desktop, Mission Control, Exposé & Notifications"),
     "screenshot-tool": ("workspace", "App, window, display, Space & region capture with templates, burst & piping"),

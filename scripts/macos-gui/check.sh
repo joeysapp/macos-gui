@@ -68,14 +68,16 @@ assert_json_expr 1 "d['success'] is False and d['code']==1" "JSON error on info 
 
 # 3. Inventory & subcommands
 assert_exit 0 "Default overview (human)" "$BIN"
-assert_json_expr 0 "len(d['tools'])>=10 and any(w['name']=='app-to-space' for w in d['workflows']) and any(s['path']=='scripts/install.sh' for s in d['scripts'])" \
+assert_json_expr 0 "len(d['tools'])>=11 and any(t['name']=='defaults-tool' for t in d['tools']) and any(w['name']=='app-to-space' for w in d['workflows']) and any(s['path']=='scripts/install.sh' for s in d['scripts'])" \
     "Default overview JSON (-j)" "$BIN" -j
-assert_json_expr 0 "len(d['tools'])>=10" "tools -j" "$BIN" tools -j
+assert_json_expr 0 "len(d['tools'])>=11" "tools -j" "$BIN" tools -j
 assert_json_expr 0 "any(w['name']=='app-to-space' and 'spaces-tool' in w['composes'] for w in d['workflows'])" \
     "workflows -j includes app-to-space with composes" "$BIN" workflows -j
 assert_json_expr 0 "any(s['path']=='scripts/install.sh' for s in d['scripts'])" "scripts -j" "$BIN" scripts -j
 assert_json_expr 0 "d['name']=='app-to-space' and d['kind']=='workflow' and 'move-app-to-space' in d['controls']" \
     "info app-to-space -j" "$BIN" info app-to-space -j
+assert_json_expr 0 "d['name']=='defaults-tool' and d['kind']=='tool' and 'dock-autohide' in d['controls']" \
+    "info defaults-tool -j" "$BIN" info defaults-tool -j
 assert_json_expr 0 "d['name']=='spaces-tool' and d['kind']=='tool'" "info spaces-tool -j" "$BIN" info spaces-tool -j
 assert_exit 0 "Quiet listing (-q --no-probe)" "$BIN" -q --no-probe
 
