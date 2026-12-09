@@ -492,9 +492,10 @@ def detect_running_processes(names, verbose=False):
         return {}
     by_name = {n: [] for n in names}
     escaped = "|".join(re.escape(n) for n in sorted(set(names), key=len, reverse=True))
-    interp = r"(?:[^ ]*/)?(?:sh|bash|zsh|dash|[Pp]ython[0-9.]*|osascript)(?: +-[^ ]+)* +"
+    interp = r"(?:[^ ]*/)?(?:sh|bash|zsh|dash|[Pp]ython[0-9.]*|osascript)(?: +-(?!c\b)[^ ]+)* +"
     pat = re.compile(rf"^(?:{interp})?(?:[^ ]*/)?({escaped})(?: |$)")
     my_pid = os.getpid()
+    my_ppid = os.getppid()
     try:
         r = subprocess.run(
             ["ps", "-axo", "pid=,etime=,command="],
@@ -514,7 +515,7 @@ def detect_running_processes(names, verbose=False):
                 pid = int(parts[0])
             except ValueError:
                 continue
-            if pid == my_pid:
+            if pid in (my_pid, my_ppid):
                 continue
             etime, cmdline = parts[1], parts[2]
             if "scripts/install.sh" in cmdline or "/check.sh" in cmdline or "macos-gui" in cmdline.split()[0]:
