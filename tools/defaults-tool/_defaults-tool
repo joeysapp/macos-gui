@@ -1,0 +1,293 @@
+#compdef defaults-tool
+
+# Zsh completion for defaults-tool.
+# Dynamically completes domain aliases, live domains, keys, and saved snapshots.
+
+_defaults-tool_domains() {
+    local tool=${commands[defaults-tool]}
+    local -a items
+    items=(
+        'global:NSGlobalDomain (global user preferences)'
+        'dock:com.apple.dock'
+        'finder:com.apple.finder'
+        'spaces:com.apple.spaces'
+        'wm:com.apple.WindowManager'
+        'screencapture:com.apple.screencapture'
+        'trackpad:com.apple.AppleMultitouchTrackpad'
+        'controlcenter:com.apple.controlcenter'
+        'systemuiserver:com.apple.systemuiserver'
+        'spotlight:com.apple.Spotlight'
+        'accessibility:com.apple.universalaccess'
+        'terminal:com.apple.Terminal'
+        'safari:com.apple.Safari'
+        'NSGlobalDomain:Global user domain'
+    )
+    local alias_file="${XDG_CONFIG_HOME:-$HOME/.config}/macos-gui/defaults_aliases.json"
+    if [[ -f "$alias_file" && $+commands[python3] -eq 1 ]]; then
+        local line
+        while IFS= read -r line; do
+            [[ -n $line ]] && items+=("$line")
+        done < <(python3 -c '
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    for k, v in sorted(data.items()):
+        print(f"{k}:{v} (user alias)")
+except Exception:
+    pass
+' "$alias_file" 2>/dev/null)
+    fi
+    if [[ -n $tool ]]; then
+        local dom
+        while IFS= read -r dom; do
+            [[ -n $dom ]] && items+=("${dom}:Preference domain")
+        done < <("$tool" domains -q 2>/dev/null)
+    fi
+    _describe -t domains 'domain' items
+    _files -g '*.plist'
+}
+
+_defaults-tool_keys() {
+    local tool=${commands[defaults-tool]}
+    local dom="$1"
+    if [[ -n $tool && -n $dom ]]; then
+        local -a keys
+        keys=(${(f)"$("$tool" get "$dom" --keys 2>/dev/null)"})
+        if (( ${#keys[@]} > 0 )); then
+            _describe -t keys "key in $dom" keys
+            return 0
+        fi
+    fi
+    return 1
+}
+
+_defaults-tool_snapshots() {
+    local snap_dir="${XDG_STATE_HOME:-$HOME/.local/state}/macos-gui/defaults_snapshots"
+    local -a snaps
+    snaps=('latest:Most recent snapshot')
+    if [[ -d "$snap_dir" ]]; then
+        local f
+        for f in "$snap_dir"/*.json(N:r:t); do
+            snaps+=("$f:Saved snapshot")
+        done
+    fi
+    _describe -t snapshots 'snapshot' snaps
+}
+
+_defaults-tool() {
+    local curcontext="$curcontext" state line ret=1
+    typeset -A opt_args
+
+    local -a subcmds
+    subcmds=(
+        'domains:List preference domains (supports globs, /regex/, --apple)'
+        'list:Alias for domains'
+        'get:Read a key or full domain with exact plist types'
+        'read:Alias for get'
+        'set:Write a key with type preservation and read-back verification'
+        'write:Alias for set'
+        'toggle:Flip a boolean preference key with read-back verification'
+        'delete:Delete a key (or whole domain with --force)'
+        'search:Search keys/values across domains (glob/regex)'
+        'export:Export canonical diffable JSON manifest (stdout or -o)'
+        'diff:Diff manifest against live system or compare two manifests'
+        'audit:Audit live system against manifest (exit 1 on drift)'
+        'check:Alias for audit'
+        'apply:Apply JSON manifest with auto-snapshot and read-back'
+        'sync:Alias for apply'
+        'snapshot:Manage saved snapshots (list, save, show, diff, rollback, delete)'
+        'rollback:Restore a saved snapshot (default: latest)'
+        'watch:Stream live key-level preference changes (NDJSON with -j)'
+        'tail:Alias for watch'
+        'logs:Query or stream (-f) cfprefsd / CFPreferences Unified Logs'
+        'alias:Inspect or manage domain shorthand aliases'
+        'reload:Safely restart associated GUI services (Dock, Finder, etc.)'
+        'version:Show tool and suite version provenance'
+        'help:Show help for a command'
+    )
+
+    local -a global_opts tx_opts
+    global_opts=(
+        '(-j --json)'{-j,--json}'[Machine-readable JSON on stdout (NDJSON for watch/logs -f)]'
+        '(-v --verbose)'{-v,--verbose}'[Emit diagnostics to stderr]'
+        '(-q --quiet)'{-q,--quiet}'[Terse/raw stdout output]'
+        '(-c --current-host)'{-c,--current-host}'[Target ByHost preferences]'
+        '(-h --help)'{-h,--help}'[Show help]'
+    )
+    tx_opts=(
+        '(-n --dry-run)'{-n,--dry-run}'[Preview changes without applying]'
+        '(-t --timeout)'{-t,--timeout}'[Read-back timeout in seconds]:seconds:(1 2 3 5)'
+        '--restart[Restart associated GUI service if changed]'
+    )
+
+    _arguments -C \
+        $global_opts \
+        '(-V --version)'{-V,--version}'[Show version provenance]' \
+        '1: :->command' \
+        '*:: :->args' && ret=0
+
+    case $state in
+        command)
+            _describe -t commands 'defaults-tool command' subcmds && ret=0
+            ;;
+        args)
+            case $words[1] in
+                domains|list)
+                    _arguments $global_opts \
+                        '--apple[Only NSGlobalDomain and com.apple.* domains]' \
+                        '--third-party[Only non-Apple domains]' \
+                        '--with-counts[Include key count for each domain]' \
+                        '--regex[Treat pattern as regular expression]' \
+                        '1::domain pattern:_defaults-tool_domains' && ret=0
+                    ;;
+                get|read)
+                    _arguments $global_opts \
+                        '(-p --path)'{-p,--path}'[Nested dot path (e.g. a.b.0.c)]:keypath:' \
+                        '--default[Fallback value if key is unset]:value:' \
+                        '(-T --type)'{-T,--type}'[Explicit type for --default]:type:(bool int float string date data array dict json)' \
+                        '--types[Print only plist type of key]' \
+                        '--effective[Query effective merged search list]' \
+                        '--keys[List key names only when omitting key]' \
+                        '--match[Filter keys by glob/regex]:pattern:' \
+                        '--raw[Print bare raw value]' \
+                        '--regex[Treat --match as regular expression]' \
+                        '1:domain:_defaults-tool_domains' \
+                        '2::key:{_defaults-tool_keys "$words[2]"}' && ret=0
+                    ;;
+                set|write)
+                    _arguments $global_opts $tx_opts \
+                        '(-T --type)'{-T,--type}'[Explicit plist type]:type:(bool int float string date data array dict json)' \
+                        '(-p --path)'{-p,--path}'[Nested dot path]:keypath:' \
+                        '--stdin[Read value from stdin]' \
+                        '1:domain:_defaults-tool_domains' \
+                        '2:key:{_defaults-tool_keys "$words[2]"}' \
+                        '3::value:' && ret=0
+                    ;;
+                toggle)
+                    _arguments $global_opts $tx_opts \
+                        '(-p --path)'{-p,--path}'[Nested dot path]:keypath:' \
+                        '--strict[Fail if key is currently unset]' \
+                        '1:domain:_defaults-tool_domains' \
+                        '2:key:{_defaults-tool_keys "$words[2]"}' && ret=0
+                    ;;
+                delete|rm|unset)
+                    _arguments $global_opts $tx_opts \
+                        '(-p --path)'{-p,--path}'[Nested dot path]:keypath:' \
+                        '--force[Required to delete an entire domain]' \
+                        '1:domain:_defaults-tool_domains' \
+                        '2::key:{_defaults-tool_keys "$words[2]"}' && ret=0
+                    ;;
+                search|find)
+                    _arguments $global_opts \
+                        '*'{-d,--domain}'[Restrict search to matching domain(s)]:domain:_defaults-tool_domains' \
+                        '--keys-only[Search key names only]' \
+                        '--values-only[Search values only]' \
+                        '--regex[Treat pattern as regular expression]' \
+                        '(-n --limit)'{-n,--limit}'[Maximum hits (0 for all)]:limit:(20 50 100 0)' \
+                        '1:pattern:' && ret=0
+                    ;;
+                export|dump)
+                    _arguments $global_opts \
+                        '(-n --dry-run)'{-n,--dry-run}'[Preview without writing file]' \
+                        '(-o --output)'{-o,--output}'[Write JSON manifest to file]:file:_files' \
+                        '*'{-k,--key}'[Export only specified key(s)]:key:' \
+                        '--keys-from[Re-export exact keys tracked by manifest]:manifest:_files -g "*.json"' \
+                        '*--exclude[Exclude keys matching pattern]:pattern:' \
+                        '--name[Manifest label]:label:' \
+                        '--regex[Treat patterns as regular expressions]' \
+                        '*:domain:_defaults-tool_domains' && ret=0
+                    ;;
+                diff|audit|check)
+                    _arguments $global_opts \
+                        '(-d --domain)'{-d,--domain}'[Scope to matching domain(s)]:domain:_defaults-tool_domains' \
+                        '--strict[Report extra keys not in manifest]' \
+                        '--exit-code[Exit 1 when differences exist]' \
+                        '--changed-only[Omit matching keys from JSON items]' \
+                        '--regex[Treat --domain as regular expression]' \
+                        '1:manifest:_files -g "*.json"' \
+                        '2::other manifest:_files -g "*.json"' && ret=0
+                    ;;
+                apply|sync|import)
+                    _arguments $global_opts $tx_opts \
+                        '(-d --domain)'{-d,--domain}'[Apply only matching domain(s)]:domain:_defaults-tool_domains' \
+                        '--no-snapshot[Skip automatic pre-apply snapshot]' \
+                        '--strict[Delete unmanaged keys in manifest domains (requires --force)]' \
+                        '--force[Allow --strict deletions]' \
+                        '--regex[Treat --domain as regular expression]' \
+                        '1:manifest:_files -g "*.json"' && ret=0
+                    ;;
+                snapshot|snapshots)
+                    local -a snap_cmds
+                    snap_cmds=(
+                        'list:List saved snapshots'
+                        'save:Save live domain state as a snapshot'
+                        'show:Print snapshot JSON'
+                        'diff:Diff snapshot against live system'
+                        'rollback:Restore a saved snapshot'
+                        'delete:Delete a snapshot (or all with --force)'
+                    )
+                    if (( CURRENT == 2 )); then
+                        _describe -t snapshot-commands 'snapshot action' snap_cmds && ret=0
+                    else
+                        case $words[2] in
+                            save)
+                                _arguments $global_opts '(-n --dry-run)'{-n,--dry-run} '--name[Snapshot label]:label:' '*:domain:_defaults-tool_domains' && ret=0
+                                ;;
+                            show|diff|rollback|restore)
+                                _arguments $global_opts $tx_opts '(-d --domain)'{-d,--domain}':domain:_defaults-tool_domains' '1::snapshot:_defaults-tool_snapshots' && ret=0
+                                ;;
+                            delete|rm)
+                                _arguments $global_opts '(-n --dry-run)'{-n,--dry-run} '--force[Required for deleting all]' '1:snapshot:_defaults-tool_snapshots' && ret=0
+                                ;;
+                            *)
+                                _arguments $global_opts && ret=0
+                                ;;
+                        esac
+                    fi
+                    ;;
+                rollback|restore)
+                    _arguments $global_opts $tx_opts \
+                        '(-d --domain)'{-d,--domain}'[Restore only matching domain(s)]:domain:_defaults-tool_domains' \
+                        '1::snapshot:_defaults-tool_snapshots' && ret=0
+                    ;;
+                watch|tail)
+                    _arguments $global_opts \
+                        '--initial[Emit initial startup snapshot event]' \
+                        '--once[Exit 0 after first change batch]' \
+                        '(-k --key)'{-k,--key}'[Filter changed keys by pattern]:pattern:' \
+                        '--interval[Poll interval in seconds (default 0.5)]:seconds:(0.2 0.5 1 2)' \
+                        '--regex[Treat --key as regular expression]' \
+                        '*:domain:_defaults-tool_domains' && ret=0
+                    ;;
+                logs)
+                    _arguments $global_opts \
+                        '--last[Time window (e.g. 30m, 2h, 1d, boot)]:window:(15m 30m 2h 1d boot)' \
+                        '(-f --follow)'{-f,--follow}'[Stream live log entries]' \
+                        '(-d --domain)'{-d,--domain}'[Filter entries mentioning domain]:domain:_defaults-tool_domains' \
+                        '--grep[Case-insensitive message filter]:text:' \
+                        '(-n --limit)'{-n,--limit}'[Newest N entries (0 for all)]:limit:(50 200 500 0)' && ret=0
+                    ;;
+                alias|aliases)
+                    local -a alias_cmds
+                    alias_cmds=('list:List built-in and user aliases' 'set:Define a user domain alias' 'remove:Remove a user domain alias')
+                    if (( CURRENT == 2 )); then
+                        _describe -t alias-commands 'alias action' alias_cmds && ret=0
+                    elif [[ $words[2] == set ]]; then
+                        _arguments $global_opts '(-n --dry-run)'{-n,--dry-run} '1:alias name:' '2:domain:_defaults-tool_domains' && ret=0
+                    else
+                        _arguments $global_opts '(-n --dry-run)'{-n,--dry-run} '1::alias name:' && ret=0
+                    fi
+                    ;;
+                reload|restart)
+                    _arguments $global_opts '(-n --dry-run)'{-n,--dry-run}'[Preview restarts]' '*:domain:_defaults-tool_domains' && ret=0
+                    ;;
+                help)
+                    _describe -t commands 'command' subcmds && ret=0
+                    ;;
+            esac
+            ;;
+    esac
+    return ret
+}
+
+_defaults-tool "$@"

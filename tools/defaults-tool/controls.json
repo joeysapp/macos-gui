@@ -1,0 +1,57 @@
+{
+  "tool": "defaults-tool",
+  "controls": [
+    {
+      "name": "dock-autohide",
+      "says": "whether the macOS Dock automatically hides and shows",
+      "phrases": ["dock autohide", "auto hide dock", "dock hiding"],
+      "value": "on-off",
+      "values": "on or off",
+      "get": ["get", "dock", "autohide", "--default", "false", "-j"],
+      "read": "value",
+      "set": ["set", "dock", "autohide", "{value}", "--type", "bool", "--restart", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "dock-orientation",
+      "says": "which screen edge the macOS Dock sits on",
+      "phrases": ["dock position", "dock side", "dock orientation"],
+      "value": "enum:bottom|left|right",
+      "values": "bottom, left, or right",
+      "get": ["get", "dock", "orientation", "--default", "bottom", "-j"],
+      "read": "value",
+      "set": ["set", "dock", "orientation", "{value}", "--type", "string", "--restart", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "finder-hidden-files",
+      "says": "whether Finder displays hidden dotfiles",
+      "phrases": ["finder hidden files", "show hidden files", "dotfiles in finder"],
+      "value": "on-off",
+      "values": "on or off",
+      "get": ["get", "finder", "AppleShowAllFiles", "--default", "false", "-j"],
+      "read": "value",
+      "set": ["set", "finder", "AppleShowAllFiles", "{value}", "--type", "bool", "--restart", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "finder-extensions",
+      "says": "whether macOS shows all filename extensions in Finder",
+      "phrases": ["filename extensions", "show file extensions", "finder extensions"],
+      "value": "on-off",
+      "values": "on or off",
+      "get": ["get", "global", "AppleShowAllExtensions", "--default", "false", "-j"],
+      "read": "value",
+      "set": ["set", "global", "AppleShowAllExtensions", "{value}", "--type", "bool", "--restart", "-j"],
+      "settle": 3
+    },
+    {
+      "name": "defaults-snapshots",
+      "says": "saved macOS defaults snapshots available for diff or rollback",
+      "phrases": ["defaults snapshots", "preference snapshots", "saved defaults backups"],
+      "get": ["snapshot", "list", "-j"],
+      "read": "snapshots.*",
+      "show": "{id} ({domain_count} domains, {key_count} keys)"
+    }
+  ]
+}
