@@ -59,15 +59,45 @@ assert_json_expr 0 "d['name']=='macos-gui' and d['suite']=='macos-gui' and 'suit
     "Version JSON (-V -j)" "$BIN" -V -j
 assert_exit 0 "Help (-h)" "$BIN" -h
 assert_exit 0 "Help (help info)" "$BIN" help info
+assert_exit 0 "Help (tree --help)" "$BIN" tree --help
+assert_exit 0 "Help (help tree)" "$BIN" help tree
 
 # 2. Usage errors
 assert_json_expr 2 "d['success'] is False and d['code']==2" "JSON error on unknown command" "$BIN" bogus -j
 assert_json_expr 2 "d['success'] is False and d['code']==2" "JSON error on unknown flag" "$BIN" --bogus -j
 assert_json_expr 2 "d['success'] is False and d['code']==2" "JSON error on info missing name" "$BIN" info -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "JSON error on tree invalid --group" "$BIN" tree --group bogus -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "JSON error on tree negative --depth" "$BIN" tree --depth -1 -j
 assert_json_expr 1 "d['success'] is False and d['code']==1" "JSON error on info unknown name" "$BIN" info no-such-tool -j
 
 # 3. Inventory & subcommands
 assert_exit 0 "Default overview (human)" "$BIN"
+assert_exit 0 "tree (human)" "$BIN" tree --no-probe
+assert_exit 0 "tree --ascii (human)" "$BIN" tree --no-probe --ascii
+assert_exit 0 "tree --running (human)" "$BIN" tree --no-probe --running
+assert_exit 0 "tree -q (flat paths)" "$BIN" tree --no-probe -q
+assert_json_expr 0 "d['success'] is True and d['tool']=='macos-gui' and d['depth']==1 and all('children' not in c for c in d['root'].get('children', []))" \
+    "tree -L 1 stops at section level" "$BIN" tree --no-probe -L 1 -j
+assert_json_expr 0 "d['success'] is True and d['group']=='domain' and any(c['name']=='system' for c in d['root']['children'])" \
+    "tree --group domain -j groups by domain" "$BIN" tree --no-probe --group domain -L 2 -j
+assert_json_expr 0 "d['success'] is True and d['running_only'] is True and isinstance(d['running_count'], int)" \
+    "tree --running -j structure" "$BIN" tree --no-probe --running -j
+assert_json_expr 0 "d['success'] is True and d['node_count']<=4 and d['truncated'] is True" \
+    "tree --max-nodes 4 enforces node budget" "$BIN" tree --no-probe -L 3 --max-nodes 4 -j
+if python3 - "$BIN" <<'PY'
+import json, subprocess, sys
+d = json.loads(subprocess.check_output([sys.argv[1], "tree", "--no-probe", "-L", "3", "-j"]))
+def count_nodes(n):
+    return 1 + sum(count_nodes(c) for c in n.get("children", []))
+assert count_nodes(d["root"]) == d["node_count"], f"node_count mismatch: {count_nodes(d['root'])} != {d['node_count']}"
+PY
+then
+    print "  ✅ tree -j satisfies recursive node_count invariant"
+    PASSED=$(( PASSED + 1 ))
+else
+    print "  ❌ tree -j node_count invariant failed"
+    FAILED=$(( FAILED + 1 ))
+fi
 assert_json_expr 0 "len(d['tools'])>=11 and any(t['name']=='defaults-tool' for t in d['tools']) and any(w['name']=='app-to-space' for w in d['workflows']) and any(s['path']=='scripts/install.sh' for s in d['scripts'])" \
     "Default overview JSON (-j)" "$BIN" -j
 assert_json_expr 0 "len(d['tools'])>=11" "tools -j" "$BIN" tools -j

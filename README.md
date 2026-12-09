@@ -4,7 +4,7 @@ Lightweight, native, scriptable CLI utilities bridging shell workflows and macOS
 
 Every tool is an independent, single-purpose executable adhering to a shared CLI contract — and intentionally engineered for **symbiotic cross-tool composition** via stable JSON/NDJSON schemas, shared wildcard/regex selectors, exit codes, and `controls.json` manifests:
 - **Universal flags**: `-h/--help` (global & per-subcommand), `-j/--json` (`jq`-ready single-line JSON / NDJSON streams), `-v/--verbose` (stderr diagnostics), `-q/--quiet`, and `-V/--version` (suite SemVer + commit + UTC build timestamp).
-- **Shared pattern & group matching**: `spaces-tool`, `window-tool`, and `display-tool` share identical wildcard (`*`, `?`), `all`/`--all`, regex (`re:<expr>`, `/<expr>/`, `--regex`), and `current` app selectors.
+- **Shared pattern, group & `tree` views**: `spaces-tool`, `window-tool`, `display-tool`, and `defaults-tool` share identical wildcard (`*`, `?`), `all`/`--all`, regex (`re:<expr>`, `/<expr>/`, `--regex`), and `current` app selectors; hierarchical tools (`defaults-tool`, `window-tool`, `macos-gui`) share a bounded, pager-friendly `tree` subcommand (`-L/--depth`, `-n/--limit`, `--max-nodes`, `--group`, `--ascii`, `-q`, and a uniform recursive `-j` JSON tree schema).
 - **Read-back transactions**: Mutating verbs read current state, act only when needed (`changed: false` otherwise), verify from the OS, and exit `4` if unconfirmed.
 - **Standard exit codes**: `0` ok, `1` failed, `2` usage/ambiguous, `3` refused (safety guard), `4` unconfirmed/timed out, `128+N` signal.
 - **Zsh completions**: Every tool ships a dynamic `_<tool>` completion installed to `~/.zsh/completions`.
@@ -18,7 +18,7 @@ Every tool is an independent, single-purpose executable adhering to a shared CLI
 Symbiotic controls for macOS Spaces, window geometry/focus, multi-display arrangement, wallpapers, captures, and Dock workspace actions:
 
 - [`spaces-tool`](tools/spaces-tool/README.md): List displays/Spaces/windows (including inactive Spaces), switch Spaces (`1..N`, `next`, `prev`, `back`), move single or batch windows across displays or Spaces (`--app current`, `--from-space`, `*`/`all`, regex, `--follow`), open apps in a chosen Space, and stream Space changes — SIP-safe.
-- [`window-tool`](tools/window-tool/README.md): Per-window & per-application Accessibility levers (`running`, `list`, `front`, `raise`, `focus`, `minimize`, `unminimize`, `close`, `hide`, `unhide`, `quit`, `resize`, `tile`, `watch`) with dynamic multi-window layouts (`grid`, `grid:RxC`, `columns`, `tri-column`, `rows`, `main-left`), ordered repeatable `--app`/`--window` selectors, `--limit`, `--keep-focus`, and safety guards.
+- [`window-tool`](tools/window-tool/README.md): Per-window & per-application Accessibility levers (`running`, `list`, `tree`, `front`, `raise`, `focus`, `minimize`, `unminimize`, `close`, `hide`, `unhide`, `quit`, `resize`, `tile`, `watch`) with dynamic multi-window layouts (`grid`, `grid:RxC`, `columns`, `tri-column`, `rows`, `main-left`), ordered repeatable `--app`/`--window` selectors, `--limit`, `--keep-focus`, and safety guards.
 - [`display-tool`](tools/display-tool/README.md): Instant CoreGraphics display inspection (IDs, persistent UUIDs, logical/pixel dimensions, HiDPI scale, `frame`/`visible_frame`), mirror/extend/toggle transactions (incl. batch `all`), resolution/refresh-rate switching (`WxH@Hz`, `--hidpi`/`--lodpi`), and zero-CPU `watch` hot-plug events.
 - [`background-tool`](tools/background-tool/README.md): Display-UUID-targeted wallpapers, solid colors, rotation, and dynamic HEIC wallpaper generation (`solar`, `time`, `appearance`).
 - [`screenshot-tool`](tools/screenshot-tool/README.md): Target apps, windows, displays (`all`), Spaces (`--return`), or regions with filename templating, burst/timelapse capture, stdout piping (`-o -`), clipboard export, and hang-guarded window capture.
@@ -37,7 +37,7 @@ Wireless screen/audio routing, CoreAudio hardware I/O, and local media playback 
 
 Structured, diffable macOS preference management with exact CoreFoundation type fidelity and automatic rollback:
 
-- [`defaults-tool`](tools/defaults-tool/README.md): Read-back-verified `CFPreferences` & `.plist` CLI (`domains`, `get`, `set`, `toggle`, `delete`, `search`, `export`, `diff`, `audit`/`check`, `apply`/`sync`, `snapshot`, `rollback`, `watch`/`tail`, `logs`, `alias`, `reload`) with lossless typed JSON manifests, stdin piping, automatic pre-apply snapshots, live key-level change streaming, and `cfprefsd` Unified Log queries.
+- [`defaults-tool`](tools/defaults-tool/README.md): Read-back-verified `CFPreferences` & `.plist` CLI (`domains`, `tree`, `get`, `set`, `toggle`, `delete`, `search`, `export`, `diff`, `audit`/`check`, `apply`/`sync`, `snapshot`, `rollback`, `watch`/`tail`, `logs`, `alias`, `reload`) with lossless typed JSON manifests, stdin piping, automatic pre-apply snapshots, live key-level change streaming, and `cfprefsd` Unified Log queries.
 
 ### Composed Multi-Tool Workflows (`workflows/`)
 
@@ -47,7 +47,7 @@ First-class, shell-agnostic executables in `workflows/<name>/` that chain multip
 
 ### Suite Index (`macos-gui`)
 
-- [`macos-gui`](scripts/macos-gui/README.md): Read-only suite directory & provenance CLI (`macos-gui`, `macos-gui tools`, `macos-gui workflows`, `macos-gui scripts`, `macos-gui info <name>`, `-j`) showing installed status, versions, build timestamps, composed dependencies, and `scripts/install.sh`. Never wraps or replaces individual tool executables.
+- [`macos-gui`](scripts/macos-gui/README.md): Read-only suite directory & provenance CLI (`macos-gui`, `macos-gui tree [--running]`, `macos-gui tools`, `macos-gui workflows`, `macos-gui scripts`, `macos-gui info <name>`, `-j`) showing installed status, versions, build timestamps, controls, live running processes, composed dependencies, and `scripts/install.sh`. Never wraps or replaces individual tool executables.
 
 ### Partials, Archive & Roadmap
 

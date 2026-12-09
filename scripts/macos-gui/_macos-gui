@@ -19,6 +19,7 @@ _macos-gui() {
     cmds=(
         'list:Show full suite overview (tools, workflows, scripts)'
         'status:Alias for list'
+        'tree:Visual/JSON tree of tools, workflows, controls & running processes'
         'tools:List primitive *-tool utilities'
         'workflows:List composed multi-tool workflows'
         'scripts:List maintenance scripts'
@@ -42,6 +43,25 @@ _macos-gui() {
     fi
 
     case "$words[2]" in
+        tree)
+            _arguments -s \
+                '1::pattern:_macos-gui_items' \
+                '--running[Show only currently running suite tools/workflows]' \
+                '--group[Group by kind or domain]:mode:(kind domain)' \
+                '(-L --depth)'{-L,--depth}'[Max tree depth (0 = unlimited)]:depth:(1 2 3 0)' \
+                '(-n --limit)'{-n,--limit}'[Max children per node (0 = unlimited)]:limit:(10 25 50 0)' \
+                '--max-nodes[Total node budget cap (0 = unlimited)]:max:(100 500 0)' \
+                '--ascii[Use plain ASCII tree connectors]' \
+                '--regex[Treat pattern as regular expression]' \
+                '--bin-dir[Override bin directory]:directory:_files -/' \
+                '--comp-dir[Override completions directory]:directory:_files -/' \
+                '--no-probe[Skip probing binary -V -j metadata]' \
+                '(-j --json)'{-j,--json}'[Uniform recursive JSON tree output]' \
+                '(-q --quiet)'{-q,--quiet}'[Flat path lines]' \
+                '(-v --verbose)'{-v,--verbose}'[Diagnostics to stderr]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            return
+            ;;
         info)
             _arguments -s \
                 '1:tool or workflow:_macos-gui_items' \
@@ -54,7 +74,7 @@ _macos-gui() {
             return
             ;;
         help)
-            local -a topics=('list' 'status' 'tools' 'workflows' 'scripts' 'info')
+            local -a topics=('list' 'status' 'tree' 'tools' 'workflows' 'scripts' 'info')
             _describe -t topics 'help topic' topics
             return
             ;;
