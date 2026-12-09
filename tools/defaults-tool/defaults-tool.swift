@@ -1643,7 +1643,7 @@ struct ParsedCommand {
 let VALUE_OPTIONS: Set<String> = [
     "type", "T", "timeout", "t", "path", "p", "default", "match", "domain", "d",
     "limit", "n", "output", "o", "keys-from", "exclude", "key", "k", "name",
-    "interval", "last", "grep",
+    "interval", "last", "grep", "depth", "L", "max-nodes", "group", "diff",
 ]
 
 func normalizeOptName(_ opt: String) -> String {
@@ -1654,6 +1654,7 @@ func normalizeOptName(_ opt: String) -> String {
     case "d": return "domain"
     case "o": return "output"
     case "k": return "key"
+    case "L": return "depth"
     case "f": return "follow"
     case "c": return "current-host"
     case "g": return "global"
@@ -1706,10 +1707,12 @@ func parseSubArgs(_ rawArgs: [String], allowShortNAsLimit: Bool = false) -> Pars
                 case "version": cmd.flags.insert("version")
                 case "regex", "apple", "third-party", "with-counts", "raw", "keys", "effective",
                      "restart", "apply", "strict", "stdin", "keys-only", "values-only", "exit-code",
-                     "no-snapshot", "initial", "once", "follow", "all", "changed-only", "types":
+                     "no-snapshot", "initial", "once", "follow", "all", "changed-only", "types",
+                     "no-values", "ascii":
                     cmd.flags.insert(body)
                 case "type", "timeout", "path", "default", "match", "domain", "limit", "output",
-                     "keys-from", "exclude", "key", "name", "interval", "last", "grep":
+                     "keys-from", "exclude", "key", "name", "interval", "last", "grep",
+                     "depth", "max-nodes", "group", "diff":
                     guard i + 1 < rawArgs.count else {
                         fail("option '--\(body)' requires a value", code: ExitCode.usage)
                     }
@@ -1755,7 +1758,7 @@ func parseSubArgs(_ rawArgs: [String], allowShortNAsLimit: Bool = false) -> Pars
                     } else {
                         dryRunMode = true
                     }
-                case "T", "t", "p", "d", "o", "k":
+                case "T", "t", "p", "d", "o", "k", "L":
                     let optName = normalizeOptName(String(ch))
                     let rest = String(chars[(j + 1)...])
                     if !rest.isEmpty {
@@ -1792,7 +1795,8 @@ func applyOption(_ cmd: inout ParsedCommand, name: String, value: String, rawArg
     case "key", "exclude", "domain":
         cmd.values[name] = value
         cmd.multiValues[name, default: []].append(value)
-    case "type", "path", "default", "match", "limit", "output", "keys-from", "name", "interval", "last", "grep":
+    case "type", "path", "default", "match", "limit", "output", "keys-from", "name", "interval", "last", "grep",
+         "depth", "max-nodes", "group", "diff":
         cmd.values[name] = value
     default:
         fail("unknown option '\(rawArg)'", code: ExitCode.usage)
@@ -2984,6 +2988,514 @@ func cmdReload(_ args: [String]) {
     }
 }
 
+// MARK: - Hierarchical Tree View (`tree`)
+
+final class TreeNode {
+    let kind: String
+    let name: String
+    var valueType: String? = nil
+    var value: PlistValue? = nil
+    var diffStatus: String? = nil
+    var desired: ManifestEntry? = nil
+    var meta: [String: Any] = [:]
+    var children: [TreeNode]? = nil
+    var truncated: Bool = false
+    var omitted: Int = 0
+
+    init(kind: String, name: String) {
+        self.kind = kind
+        self.name = name
+    }
+
+    func toJSON(includeValues: Bool) -> [String: Any] {
+        var obj: [String: Any] = [
+            "kind": kind,
+            "name": name,
+        ]
+        if let vt = valueType { obj["type"] = vt }
+        if includeValues, let v = value {
+            // Omit redundant full subtree payload on expanded containers; keep scalar/unexpanded values
+            switch v {
+            case .array, .dict:
+                if children == nil { obj["value"] = v.toJSON() }
+            default:
+                obj["value"] = v.toJSON()
+            }
+        }
+        if let ds = diffStatus { obj["diff_status"] = ds }
+        if let des = desired { obj["desired"] = des.toJSON() }
+        if !meta.isEmpty { obj["meta"] = meta }
+        if truncated {
+            obj["truncated"] = true
+            obj["omitted"] = omitted
+        }
+        if let ch = children {
+            obj["children"] = ch.map { $0.toJSON(includeValues: includeValues) }
+        }
+        return obj
+    }
+
+    var anyTruncated: Bool {
+        if truncated { return true }
+        return children?.contains(where: { $0.anyTruncated }) ?? false
+    }
+}
+
+final class TreeBudget {
+    let maxDepth: Int     // 0 = unlimited
+    let limit: Int        // per-node child cap, 0 = unlimited
+    let maxNodes: Int     // total node cap, 0 = unlimited
+    var nodeCount: Int = 1 // includes root
+    var hitMaxNodes: Bool = false
+
+    init(maxDepth: Int, limit: Int, maxNodes: Int) {
+        self.maxDepth = maxDepth
+        self.limit = limit
+        self.maxNodes = maxNodes
+    }
+
+    func canExpand(atDepth depth: Int) -> Bool {
+        maxDepth == 0 || depth < maxDepth
+    }
+
+    func takeSlot() -> Bool {
+        if maxNodes > 0 && nodeCount >= maxNodes {
+            hitMaxNodes = true
+            return false
+        }
+        nodeCount += 1
+        return true
+    }
+}
+
+func vendorGroup(for domain: String) -> String {
+    if domain == "NSGlobalDomain" { return "NSGlobalDomain" }
+    if domain.hasPrefix("/") { return "files" }
+    let parts = domain.split(separator: ".")
+    if parts.count >= 2 {
+        return "\(parts[0]).\(parts[1])"
+    }
+    return "other"
+}
+
+func buildValueNode(
+    kind: String,
+    name: String,
+    val: PlistValue,
+    depth: Int,
+    budget: TreeBudget,
+    includeValues: Bool
+) -> TreeNode {
+    let node = TreeNode(kind: kind, name: name)
+    node.valueType = val.typeName
+    node.value = val
+
+    switch val {
+    case .dict(let d):
+        node.meta["count"] = d.count
+        if budget.canExpand(atDepth: depth) && !d.isEmpty {
+            let keys = d.keys.sorted()
+            var kids: [TreeNode] = []
+            let cap = budget.limit > 0 ? min(budget.limit, keys.count) : keys.count
+            for k in keys.prefix(cap) {
+                guard budget.takeSlot() else { break }
+                kids.append(buildValueNode(
+                    kind: "key", name: k, val: d[k]!, depth: depth + 1,
+                    budget: budget, includeValues: includeValues
+                ))
+            }
+            node.children = kids
+            if kids.count < keys.count {
+                node.truncated = true
+                node.omitted = keys.count - kids.count
+            }
+        }
+    case .array(let a):
+        node.meta["count"] = a.count
+        if budget.canExpand(atDepth: depth) && !a.isEmpty {
+            var kids: [TreeNode] = []
+            let cap = budget.limit > 0 ? min(budget.limit, a.count) : a.count
+            for idx in 0..<cap {
+                guard budget.takeSlot() else { break }
+                kids.append(buildValueNode(
+                    kind: "item", name: String(idx), val: a[idx], depth: depth + 1,
+                    budget: budget, includeValues: includeValues
+                ))
+            }
+            node.children = kids
+            if kids.count < a.count {
+                node.truncated = true
+                node.omitted = a.count - kids.count
+            }
+        }
+    case .data(let d):
+        node.meta["bytes"] = d.count
+    default:
+        break
+    }
+    return node
+}
+
+func formatTreeNodeLabel(_ node: TreeNode, includeValues: Bool) -> String {
+    switch node.kind {
+    case "root":
+        let doms = node.meta["domain_count"] as? Int ?? 0
+        return "\(node.name)  [\(doms) domain\(doms == 1 ? "" : "s")]"
+    case "group":
+        let cnt = node.meta["domain_count"] as? Int ?? 0
+        return "\(node.name)  (\(cnt) domain\(cnt == 1 ? "" : "s"))"
+    case "domain":
+        var parts: [String] = []
+        if let al = node.meta["alias"] as? String { parts.append("alias: \(al)") }
+        if let kc = node.meta["key_count"] as? Int { parts.append("\(kc) key\(kc == 1 ? "" : "s")") }
+        let suffix = parts.isEmpty ? "" : "  (\(parts.joined(separator: ", ")))"
+        return "\(node.name)\(suffix)"
+    case "key", "item":
+        let diffPrefix: String
+        switch node.diffStatus {
+        case "match": diffPrefix = "✓ "
+        case "drift": diffPrefix = "~ "
+        case "missing": diffPrefix = "+ "
+        case "delete_pending": diffPrefix = "- "
+        default: diffPrefix = ""
+        }
+        let typeTag = node.valueType.map { " [\($0)]" } ?? ""
+        if node.diffStatus == "missing", let des = node.desired {
+            return "\(diffPrefix)\(node.name)  <unset> -> \(entrySummary(des))"
+        }
+        if node.diffStatus == "delete_pending" {
+            return "\(diffPrefix)\(node.name)\(typeTag) = \(node.value?.humanSummary(maxLen: 70) ?? "?") -> <delete>"
+        }
+        if let v = node.value {
+            switch v {
+            case .dict(let d):
+                let summary = "[\(v.typeName), \(d.count) key\(d.count == 1 ? "" : "s")]"
+                if !includeValues || node.children != nil { return "\(diffPrefix)\(node.name) \(summary)" }
+                return "\(diffPrefix)\(node.name) \(summary)"
+            case .array(let a):
+                let summary = "[\(v.typeName), \(a.count) item\(a.count == 1 ? "" : "s")]"
+                return "\(diffPrefix)\(node.name) \(summary)"
+            default:
+                if !includeValues { return "\(diffPrefix)\(node.name)\(typeTag)" }
+                if node.diffStatus == "drift", let des = node.desired {
+                    return "\(diffPrefix)\(node.name)\(typeTag) = \(v.humanSummary(maxLen: 70))  (desired: \(entrySummary(des)))"
+                }
+                return "\(diffPrefix)\(node.name)\(typeTag) = \(v.humanSummary(maxLen: 90))"
+            }
+        }
+        return "\(diffPrefix)\(node.name)\(typeTag)"
+    default:
+        return node.name
+    }
+}
+
+func renderTreeHuman(_ root: TreeNode, includeValues: Bool, ascii: Bool) {
+    let branch = ascii ? "|-- " : "├── "
+    let lastBranch = ascii ? "`-- " : "└── "
+    let pipe = ascii ? "|   " : "│   "
+    let space = "    "
+    let ellipsis = ascii ? "..." : "…"
+
+    say(formatTreeNodeLabel(root, includeValues: includeValues))
+
+    func walk(_ node: TreeNode, prefix: String) {
+        let kids = node.children ?? []
+        let hasMore = node.truncated && node.omitted > 0
+        let totalLines = kids.count + (hasMore ? 1 : 0)
+
+        for (i, child) in kids.enumerated() {
+            let isLast = (i == totalLines - 1)
+            let conn = isLast ? lastBranch : branch
+            say("\(prefix)\(conn)\(formatTreeNodeLabel(child, includeValues: includeValues))")
+            if (child.children != nil && !(child.children?.isEmpty ?? true)) || (child.truncated && child.omitted > 0) {
+                walk(child, prefix: prefix + (isLast ? space : pipe))
+            }
+        }
+        if hasMore {
+            say("\(prefix)\(lastBranch)\(ellipsis) (+\(node.omitted) more)")
+        }
+    }
+
+    walk(root, prefix: "")
+}
+
+func renderTreeQuiet(_ root: TreeNode, includeValues: Bool) {
+    func walk(_ node: TreeNode, pathParts: [String]) {
+        let kids = node.children ?? []
+        switch node.kind {
+        case "root", "group":
+            for c in kids { walk(c, pathParts: pathParts) }
+        case "domain":
+            if kids.isEmpty {
+                print(node.name)
+            } else {
+                for c in kids { walk(c, pathParts: [node.name]) }
+            }
+        case "key", "item":
+            let nextPath = pathParts + [node.name]
+            if !kids.isEmpty {
+                for c in kids { walk(c, pathParts: nextPath) }
+            } else {
+                let p = nextPath.joined(separator: "/")
+                if includeValues, let v = node.value {
+                    print("\(p)=\(v.rawString())")
+                } else {
+                    print(p)
+                }
+            }
+        default:
+            for c in kids { walk(c, pathParts: pathParts) }
+        }
+    }
+    walk(root, pathParts: [])
+    fflush(stdout)
+}
+
+func cmdTree(_ args: [String]) {
+    let a = parseSubArgs(args, allowShortNAsLimit: true)
+    if a.has("help") { printSubcommandHelp("tree"); exit(ExitCode.ok) }
+    if a.has("apple") && a.has("third-party") {
+        fail("--apple and --third-party cannot be combined", code: ExitCode.usage)
+    }
+
+    let hasExplicitTargets = !a.pos.isEmpty
+    let defaultDepth = hasExplicitTargets ? 3 : 2
+    var maxDepth = defaultDepth
+    if let ds = a.val("depth") {
+        guard let n = Int(ds), n >= 0 else {
+            fail("invalid --depth '\(ds)' (expected whole number >= 0)", code: ExitCode.usage)
+        }
+        maxDepth = n
+    }
+    var limit = 25
+    if let ls = a.val("limit") {
+        guard let n = Int(ls), n >= 0 else {
+            fail("invalid --limit '\(ls)' (expected whole number >= 0)", code: ExitCode.usage)
+        }
+        limit = n
+    }
+    var maxNodes = 500
+    if let msVal = a.val("max-nodes") {
+        guard let n = Int(msVal), n >= 0 else {
+            fail("invalid --max-nodes '\(msVal)' (expected whole number >= 0)", code: ExitCode.usage)
+        }
+        maxNodes = n
+    }
+
+    let groupMode: String
+    if let g = a.val("group")?.lowercased() {
+        guard g == "vendor" || g == "none" else {
+            fail("invalid --group '\(g)' (expected vendor|none)", code: ExitCode.usage)
+        }
+        groupMode = g
+    } else {
+        groupMode = hasExplicitTargets ? "none" : "vendor"
+    }
+
+    let includeValues = !(a.has("keys-only") || a.has("no-values"))
+    let ascii = a.has("ascii")
+    let keyFilterPattern = a.val("key") ?? a.val("match")
+    let keyMatcher = keyFilterPattern.map { StringMatcher.compile($0, forceRegex: a.has("regex")) }
+
+    do {
+        var diffManifest: Manifest? = nil
+        if let diffSrc = a.val("diff") {
+            let data = try readInputData(source: diffSrc)
+            diffManifest = try Manifest.parse(data: data)
+        }
+
+        // Resolve target domains
+        var targets: [DomainTarget] = []
+        var seen = Set<String>()
+        if hasExplicitTargets {
+            let allDomains = PrefsStore.listDomains(currentHost: currentHostMode, withCounts: false)
+            for raw in a.pos {
+                let direct = resolveDomain(raw)
+                if direct.isFile {
+                    if !seen.contains(direct.displayName) {
+                        seen.insert(direct.displayName)
+                        targets.append(direct)
+                    }
+                    continue
+                }
+                let m = StringMatcher.compile(raw, forceRegex: a.has("regex"))
+                if m.isExplicitPattern {
+                    for d in allDomains where m.matches(d.domain) || (d.alias.map { m.matches($0) } ?? false) {
+                        if !seen.contains(d.domain) {
+                            seen.insert(d.domain)
+                            targets.append(d.domain == "NSGlobalDomain" ? .global : .named(d.domain))
+                        }
+                    }
+                } else {
+                    if !seen.contains(direct.displayName) {
+                        seen.insert(direct.displayName)
+                        targets.append(direct)
+                    }
+                }
+            }
+        } else if let dm = diffManifest {
+            for dom in dm.domains.keys.sorted() {
+                let t = resolveDomain(dom)
+                if !seen.contains(t.displayName) {
+                    seen.insert(t.displayName)
+                    targets.append(t)
+                }
+            }
+        } else {
+            let allDomains = PrefsStore.listDomains(currentHost: currentHostMode, withCounts: false)
+            for d in allDomains {
+                if !seen.contains(d.domain) {
+                    seen.insert(d.domain)
+                    targets.append(d.domain == "NSGlobalDomain" ? .global : .named(d.domain))
+                }
+            }
+        }
+
+        if a.has("apple") {
+            targets = targets.filter { $0.displayName == "NSGlobalDomain" || $0.displayName.hasPrefix("com.apple.") }
+        } else if a.has("third-party") {
+            targets = targets.filter { $0.displayName != "NSGlobalDomain" && !$0.displayName.hasPrefix("com.apple.") }
+        }
+
+        let revAliases = reverseAliasMap()
+        let budget = TreeBudget(maxDepth: maxDepth, limit: limit, maxNodes: maxNodes)
+        let root = TreeNode(kind: "root", name: "defaults (\(currentHostMode ? "current" : "any"))")
+        root.meta["host"] = currentHostMode ? "current" : "any"
+        root.meta["domain_count"] = targets.count
+        root.meta["group"] = groupMode
+
+        func buildDomainNode(_ target: DomainTarget, atDepth depth: Int) -> TreeNode {
+            let dNode = TreeNode(kind: "domain", name: target.displayName)
+            if let al = revAliases[target.displayName] { dNode.meta["alias"] = al }
+
+            let needsKeys = budget.canExpand(atDepth: depth) || diffManifest != nil || keyMatcher != nil
+            if needsKeys {
+                let live = (try? PrefsStore.readDomain(target, currentHost: currentHostMode)) ?? [:]
+                let desiredForDom = diffManifest?.domains[target.displayName] ?? [:]
+
+                var candidateKeys = Set(live.keys).union(desiredForDom.keys)
+                if let km = keyMatcher {
+                    candidateKeys = candidateKeys.filter { km.matches($0) }
+                }
+                let sortedKeys = candidateKeys.sorted()
+                dNode.meta["key_count"] = sortedKeys.count
+
+                if budget.canExpand(atDepth: depth) && !sortedKeys.isEmpty {
+                    var kids: [TreeNode] = []
+                    let cap = budget.limit > 0 ? min(budget.limit, sortedKeys.count) : sortedKeys.count
+                    for k in sortedKeys.prefix(cap) {
+                        guard budget.takeSlot() else { break }
+                        let liveVal = live[k]
+                        let wantEntry = desiredForDom[k]
+                        let kNode: TreeNode
+                        if let v = liveVal {
+                            kNode = buildValueNode(
+                                kind: "key", name: k, val: v, depth: depth + 1,
+                                budget: budget, includeValues: includeValues
+                            )
+                        } else {
+                            kNode = TreeNode(kind: "key", name: k)
+                        }
+                        if let want = wantEntry {
+                            kNode.desired = want
+                            switch want {
+                            case .delete:
+                                kNode.diffStatus = (liveVal != nil) ? "delete_pending" : "match"
+                            case .set(let wv):
+                                if let lv = liveVal {
+                                    kNode.diffStatus = (lv == wv) ? "match" : "drift"
+                                } else {
+                                    kNode.diffStatus = "missing"
+                                }
+                            }
+                        }
+                        kids.append(kNode)
+                    }
+                    dNode.children = kids
+                    if kids.count < sortedKeys.count {
+                        dNode.truncated = true
+                        dNode.omitted = sortedKeys.count - kids.count
+                    }
+                }
+            }
+            return dNode
+        }
+
+        if budget.canExpand(atDepth: 0) && !targets.isEmpty {
+            if groupMode == "vendor" {
+                var grouped: [String: [DomainTarget]] = [:]
+                for t in targets {
+                    grouped[vendorGroup(for: t.displayName), default: []].append(t)
+                }
+                let groupNames = grouped.keys.sorted()
+                var groupKids: [TreeNode] = []
+                let gCap = budget.limit > 0 ? min(budget.limit, groupNames.count) : groupNames.count
+                for gName in groupNames.prefix(gCap) {
+                    guard budget.takeSlot() else { break }
+                    let doms = grouped[gName]!.sorted { $0.displayName < $1.displayName }
+                    let gNode = TreeNode(kind: "group", name: gName)
+                    gNode.meta["domain_count"] = doms.count
+                    if budget.canExpand(atDepth: 1) {
+                        var domKids: [TreeNode] = []
+                        let dCap = budget.limit > 0 ? min(budget.limit, doms.count) : doms.count
+                        for t in doms.prefix(dCap) {
+                            guard budget.takeSlot() else { break }
+                            domKids.append(buildDomainNode(t, atDepth: 2))
+                        }
+                        gNode.children = domKids
+                        if domKids.count < doms.count {
+                            gNode.truncated = true
+                            gNode.omitted = doms.count - domKids.count
+                        }
+                    }
+                    groupKids.append(gNode)
+                }
+                root.children = groupKids
+                if groupKids.count < groupNames.count {
+                    root.truncated = true
+                    root.omitted = groupNames.count - groupKids.count
+                }
+            } else {
+                var domKids: [TreeNode] = []
+                let dCap = budget.limit > 0 ? min(budget.limit, targets.count) : targets.count
+                for t in targets.prefix(dCap) {
+                    guard budget.takeSlot() else { break }
+                    domKids.append(buildDomainNode(t, atDepth: 1))
+                }
+                root.children = domKids
+                if domKids.count < targets.count {
+                    root.truncated = true
+                    root.omitted = targets.count - domKids.count
+                }
+            }
+        }
+
+        if jsonMode {
+            emitJSON([
+                "success": true,
+                "tool": TOOL_NAME,
+                "depth": maxDepth,
+                "limit": limit,
+                "max_nodes": maxNodes,
+                "group": groupMode,
+                "node_count": budget.nodeCount,
+                "truncated": root.anyTruncated || budget.hitMaxNodes,
+                "root": root.toJSON(includeValues: includeValues),
+            ])
+            return
+        }
+        if quietMode {
+            renderTreeQuiet(root, includeValues: includeValues)
+            return
+        }
+        renderTreeHuman(root, includeValues: includeValues, ascii: ascii)
+    } catch let e as DefaultsError {
+        fail(e.description, code: e.code)
+    } catch {
+        fail(error.localizedDescription, code: ExitCode.failed)
+    }
+}
+
 // MARK: - Live Watch (`watch` / `tail`)
 
 var watchKeepAlive: [AnyObject] = []
@@ -3410,6 +3922,7 @@ Usage:
 
 Commands:
   domains [pattern]              List preference domains (supports globs, /regex/, --apple)
+  tree [domains...]              Hierarchical visual/JSON tree of domains, keys & nested values
   get <domain> [key]             Read a key or full domain with exact plist types
   set <domain> <key> <value>     Write a key with type preservation & read-back verification
   toggle <domain> <key>          Flip a boolean preference key with read-back verification
@@ -3474,6 +3987,28 @@ Usage: \(TOOL_NAME) domains [pattern] [--apple|--third-party] [--with-counts] [-
 
 List macOS preference domains known to cfprefsd and ~/Library/Preferences.
 Pattern accepts globs (`com.apple.*`), regex (`re:...`, `/.../`, `--regex`), or substring.
+""")
+    case "tree":
+        print("""
+Usage: \(TOOL_NAME) tree [domain-or-pattern...] [options]
+
+Render a bounded, pager-friendly visual or JSON tree of domains, keys, and nested
+dicts/arrays. Defaults to --group vendor -L 2 when browsing all domains, or
+--group none -L 3 when targeting explicit domain(s).
+
+Options:
+  -L, --depth <n>         Max tree depth (0 = unlimited; default: 2 all / 3 explicit)
+  -n, --limit <n>         Max children per node (default: 25, 0 = unlimited)
+  --max-nodes <n>         Total node budget cap (default: 500, 0 = unlimited)
+  --group <vendor|none>   Group domains by reverse-DNS vendor or keep flat
+  -k, --key <pattern>     Filter keys inside domains (glob/regex/substring)
+  --keys-only             Structural outline without leaf values (alias: --no-values)
+  --diff <manifest|->     Overlay manifest drift (✓ match, ~ drift, + missing, - delete)
+  --apple|--third-party   Filter Apple or third-party domains
+  --ascii                 Use plain ASCII connectors instead of UTF-8 box drawing
+  --regex                 Treat domain/key patterns as regular expressions
+  -c, --current-host      Inspect ByHost preferences
+  -q, --quiet             Flat path lines (domain/key=value) for grep/fzf/awk
 """)
     case "get", "read":
         print("""
@@ -3724,6 +4259,8 @@ case "version":
     printVersion()
 case "domains", "list":
     cmdDomains(subArgs)
+case "tree":
+    cmdTree(subArgs)
 case "get", "read":
     cmdGet(subArgs)
 case "set", "write":

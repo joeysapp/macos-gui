@@ -82,6 +82,7 @@ _defaults-tool() {
     subcmds=(
         'domains:List preference domains (supports globs, /regex/, --apple)'
         'list:Alias for domains'
+        'tree:Hierarchical visual/JSON tree of domains, keys & nested values'
         'get:Read a key or full domain with exact plist types'
         'read:Alias for get'
         'set:Write a key with type preservation and read-back verification'
@@ -139,6 +140,21 @@ _defaults-tool() {
                         '--with-counts[Include key count for each domain]' \
                         '--regex[Treat pattern as regular expression]' \
                         '1::domain pattern:_defaults-tool_domains' && ret=0
+                    ;;
+                tree)
+                    _arguments $global_opts \
+                        '(-L --depth)'{-L,--depth}'[Max tree depth (0 = unlimited)]:depth:(1 2 3 4 0)' \
+                        '(-n --limit)'{-n,--limit}'[Max children per node (0 = unlimited)]:limit:(10 25 50 0)' \
+                        '--max-nodes[Total node cap (0 = unlimited)]:max:(100 500 2000 0)' \
+                        '--group[Domain grouping mode]:mode:(vendor none)' \
+                        '(-k --key --match)'{-k,--key,--match}'[Filter keys by glob/regex]:pattern:' \
+                        '(--keys-only --no-values)'{--keys-only,--no-values}'[Omit leaf values]' \
+                        '--diff[Overlay manifest drift onto tree]:manifest:_files -g "*.json"' \
+                        '--apple[Only Apple domains]' \
+                        '--third-party[Only third-party domains]' \
+                        '--ascii[Use plain ASCII tree connectors]' \
+                        '--regex[Treat patterns as regular expressions]' \
+                        '*:domain:_defaults-tool_domains' && ret=0
                     ;;
                 get|read)
                     _arguments $global_opts \

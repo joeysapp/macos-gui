@@ -83,7 +83,7 @@ assert_json_expr 0 "d['name']=='defaults-tool' and d['suite']=='macos-gui' and '
     "Version JSON (-V -j)" "$BIN" -V -j
 assert_exit 0 "Help (-h)" "$BIN" -h
 assert_exit 0 "Help (--help)" "$BIN" --help
-for sub in domains get set toggle delete search export diff audit apply snapshot rollback watch logs alias reload; do
+for sub in domains tree get set toggle delete search export diff audit apply snapshot rollback watch logs alias reload; do
     assert_exit 0 "Subcommand help ($sub --help)" "$BIN" "$sub" --help
     assert_exit 0 "Subcommand help (help $sub)" "$BIN" help "$sub"
 done
@@ -158,6 +158,50 @@ assert_json_expr 0 "d['count']>=1 and any(m['key']=='greeting' for m in d['match
 assert_json_expr 0 "d['count']>=5 and 'enabled' in d['values'] and d['types']['enabled']=='bool'" \
     "get whole domain -j" "$BIN" get "$PLIST_A" -j
 
+# 6b. Hierarchical Tree View (depth, limit, max-nodes, group, keys-only, ascii, diff overlay, quiet, leaf 1:1 fidelity)
+assert_json_expr 2 "d['success'] is False and d['code']==2" \
+    "tree rejects invalid --group" "$BIN" tree "$PLIST_A" --group bogus -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" \
+    "tree rejects negative --depth" "$BIN" tree "$PLIST_A" --depth -1 -j
+assert_json_expr 0 "d['tool']=='defaults-tool' and d['depth']==1 and all('children' not in c for c in d['root']['children'])" \
+    "tree -L 1 stops at domain level (no grandchildren)" "$BIN" tree "$PLIST_A" -L 1 -j
+assert_json_expr 0 "d['root']['children'][0]['truncated'] is True and len(d['root']['children'][0]['children'])==2 and d['root']['children'][0]['omitted']>=4" \
+    "tree --limit 2 enforces exact child cap & omitted count" "$BIN" tree "$PLIST_A" -L 2 --limit 2 -j
+assert_json_expr 0 "d['node_count']<=4 and d['truncated'] is True" \
+    "tree --max-nodes 4 enforces total node budget" "$BIN" tree "$PLIST_A" -L 3 --max-nodes 4 -j
+assert_json_expr 0 "d['group']=='vendor' and d['root']['children'][0]['kind']=='group' and d['root']['children'][0]['name']=='files'" \
+    "tree --group vendor groups file plist under files" "$BIN" tree "$PLIST_A" --group vendor -L 2 -j
+assert_json_expr 0 "all('value' not in k for k in d['root']['children'][0]['children'])" \
+    "tree --keys-only omits leaf values in JSON" "$BIN" tree "$PLIST_A" -L 2 --keys-only -j
+assert_exit 0 "tree --ascii human rendering" "$BIN" tree "$PLIST_A" -L 3 --ascii
+if "$BIN" tree "$PLIST_A" -L 4 -q | grep -q "ui/items/1=b"; then
+    print "  ✅ tree -q emits flat nested path lines (domain/key/nested=value)"
+    PASSED=$(( PASSED + 1 ))
+else
+    print "  ❌ tree -q missing expected nested path line"
+    FAILED=$(( FAILED + 1 ))
+fi
+# Verify tree leaf node matches get -j 1:1 and node_count invariant holds
+if python3 - "$BIN" "$PLIST_A" <<'PY'
+import json, subprocess, sys
+bin_p, plist = sys.argv[1], sys.argv[2]
+tree = json.loads(subprocess.check_output([bin_p, "tree", plist, "-L", "4", "--limit", "0", "--max-nodes", "0", "-j"]))
+def count_nodes(n):
+    return 1 + sum(count_nodes(c) for c in n.get("children", []))
+assert count_nodes(tree["root"]) == tree["node_count"], "node_count invariant failed"
+dom_node = tree["root"]["children"][0]
+by_key = {c["name"]: c for c in dom_node["children"]}
+got = json.loads(subprocess.check_output([bin_p, "get", plist, "count", "-j"]))
+assert by_key["count"]["type"] == got["type"] and by_key["count"]["value"] == got["value"]
+PY
+then
+    print "  ✅ tree -j satisfies node_count invariant and 1:1 leaf fidelity with get -j"
+    PASSED=$(( PASSED + 1 ))
+else
+    print "  ❌ tree -j invariant/fidelity check failed"
+    FAILED=$(( FAILED + 1 ))
+fi
+
 # 7. Export, Diff, Audit/Check, Stdin Piping, Apply + Auto-Snapshot + Exact Rollback
 assert_json_expr 0 "d['success'] is True and d['domain_count']==1 and d['key_count']>=6" \
     "export plist to manifest file" "$BIN" export "$PLIST_A" -o "$MANIFEST" -j
@@ -170,6 +214,8 @@ assert_json_expr 0 "d['compliant'] is True and d['summary']['changes']==0" \
 "$BIN" delete "$PLIST_A" greeting -q
 assert_json_expr 1 "d['compliant'] is False and d['summary']['drift']==1 and d['summary']['missing']==1" \
     "audit detects drift & missing key (exit 1)" "$BIN" audit "$MANIFEST" -j
+assert_json_expr 0 "any(k.get('diff_status')=='drift' for k in d['root']['children'][0]['children']) and any(k.get('diff_status')=='missing' for k in d['root']['children'][0]['children'])" \
+    "tree --diff overlays drift and missing statuses onto live tree" "$BIN" tree "$PLIST_A" --diff "$MANIFEST" -L 2 -j
 assert_json_expr 0 "d['compliant'] is False and d['summary']['extra']==1" \
     "diff --strict detects extra key (exit 0)" "$BIN" diff "$MANIFEST" --strict -j
 

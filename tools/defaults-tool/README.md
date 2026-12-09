@@ -24,6 +24,7 @@ Part of the [`macos-gui`](../../README.md) suite — installed to `~/.local/bin/
 | Command | Aliases | What it does |
 | --- | --- | --- |
 | `domains [pattern]` | `list` | List preference domains (`--apple`, `--third-party`, `--with-counts`, globs, `/regex/`) |
+| `tree [domains...]` | — | Bounded, pager-friendly visual or JSON tree (`-L/--depth`, `-n/--limit`, `--max-nodes`, `--group`, `--diff`, `--keys-only`, `--ascii`, `-q`) |
 | `get <domain> [key]` | `read` | Read one key or an entire domain (`-p/--path`, `--default`, `--effective`, `--keys`, `--match`, `--types`, `--raw`) |
 | `set <domain> <key> <val>` | `write` | Type-safe read-back write (`-T/--type`, `-p/--path`, `--stdin`, `--restart`, `-n/--dry-run`) |
 | `toggle <domain> <key>` | — | Flip a boolean key with read-back verification (`--strict`, `--restart`, `-n`) |
@@ -105,30 +106,36 @@ defaults-tool get dock autohide --default false -j
 defaults-tool toggle dock autohide --restart
 defaults-tool set finder AppleShowAllFiles true --restart
 
-# 2. Discover which plist key a System Settings toggle actually modifies
+# 2. Browse domains/keys/nested dicts visually (pager-ready) or as uniform JSON tree
+defaults-tool tree dock finder -L 3 --limit 20 | less
+defaults-tool tree --apple --group vendor -L 2
+defaults-tool tree --diff ~/dotfiles/macos.json
+defaults-tool tree dock -L 3 -j | jq '.root.children[0].children[] | {name, type, value}'
+
+# 3. Discover which plist key a System Settings toggle actually modifies
 defaults-tool watch --once -j
 
-# 3. Record a curated macOS dotfile manifest, refresh its keys from live state, and audit drift
+# 4. Record a curated macOS dotfile manifest, refresh its keys from live state, and audit drift
 defaults-tool export dock finder -k autohide -k orientation -k AppleShowAllFiles -o ~/dotfiles/macos.json
 defaults-tool export --keys-from ~/dotfiles/macos.json -o ~/dotfiles/macos.json
 defaults-tool audit ~/dotfiles/macos.json
 
-# 4. Preview, apply with automatic rollback snapshot, and undo if desired
+# 5. Preview, apply with automatic rollback snapshot, and undo if desired
 defaults-tool apply ~/dotfiles/macos.json --dry-run
 defaults-tool apply ~/dotfiles/macos.json --restart
 defaults-tool rollback latest --restart
 
-# 5. Pipe inline JSON directly from stdin
+# 6. Pipe inline JSON directly from stdin
 echo '{"dock":{"autohide":true,"tilesize":44}}' | defaults-tool apply - --restart
 
-# 6. Symbiotic demo/screenshot prep (defaults-tool + window-tool + screenshot-tool)
+# 7. Symbiotic demo/screenshot prep (defaults-tool + window-tool + screenshot-tool)
 defaults-tool snapshot save dock finder --name pre-demo
 defaults-tool set dock autohide true --restart -q
 defaults-tool set finder CreateDesktop false --restart -q
 screenshot-tool -S 1 -o ~/Desktop/clean_demo.png --force
 defaults-tool rollback latest --restart -q
 
-# 7. Watch cfprefsd Unified Logs filtered by domain
+# 8. Watch cfprefsd Unified Logs filtered by domain
 defaults-tool logs --last 15m --domain dock
 defaults-tool logs -f --domain com.apple.dock -j | jq -r '.message'
 ```
