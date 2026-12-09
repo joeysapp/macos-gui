@@ -73,7 +73,7 @@ assert_json_expr 0 "d['name']=='window-tool' and 'version' in d and d['suite']==
 assert_exit 0 "Help (-h)" "$BIN" -h
 assert_exit 0 "Help (--help)" "$BIN" --help
 assert_exit 0 "Help command" "$BIN" help
-for sub in running list front raise focus minimize unminimize close hide unhide quit resize tile watch; do
+for sub in running list tree front raise focus minimize unminimize close hide unhide quit resize tile watch; do
     assert_exit 0 "Subcommand help ($sub --help)" "$BIN" "$sub" --help
     assert_exit 0 "Subcommand help (help $sub)" "$BIN" help "$sub"
 done
@@ -108,6 +108,31 @@ assert_json_expr 0 "isinstance(d['windows'], list) and d['count']==len(d['window
 assert_json_expr 0 "all(w['onscreen'] for w in d['windows'])" "list --onscreen -j filter" "$BIN" list --onscreen -j
 assert_exit 0 "front (human)" "$BIN" front
 assert_json_expr 0 "'app' in d and 'window' in d" "front -j structure" "$BIN" front -j
+assert_exit 0 "tree (human)" "$BIN" tree
+assert_exit 0 "tree --ascii (human)" "$BIN" tree --ascii
+assert_exit 0 "tree -q (flat paths)" "$BIN" tree -q
+assert_json_expr 2 "d['success'] is False and d['code']==2" "tree rejects invalid --group" "$BIN" tree --group bogus -j
+assert_json_expr 2 "d['success'] is False and d['code']==2" "tree rejects negative --depth" "$BIN" tree --depth -1 -j
+assert_json_expr 0 "d['success'] is True and d['tool']=='window-tool' and d['depth']==1 and d['root']['kind']=='root' and all('children' not in c for c in d['root'].get('children', []))" \
+    "tree -L 1 stops at app level (no grandchildren)" "$BIN" tree --all-apps -L 1 -j
+assert_json_expr 0 "d['success'] is True and d['group']=='display' and d['root']['kind']=='root'" \
+    "tree --group display -j structure" "$BIN" tree --group display -L 2 -j
+assert_json_expr 0 "d['success'] is True and d['node_count']<=3" \
+    "tree --max-nodes 3 enforces total node cap" "$BIN" tree --all-apps --max-nodes 3 -j
+if python3 - "$BIN" <<'PY'
+import json, subprocess, sys
+d = json.loads(subprocess.check_output([sys.argv[1], "tree", "--all-apps", "-L", "3", "-j"]))
+def count_nodes(n):
+    return 1 + sum(count_nodes(c) for c in n.get("children", []))
+assert count_nodes(d["root"]) == d["node_count"], f"node_count mismatch: {count_nodes(d['root'])} != {d['node_count']}"
+PY
+then
+    print "  ✅ tree -j satisfies recursive node_count invariant"
+    PASSED=$(( PASSED + 1 ))
+else
+    print "  ❌ tree -j node_count invariant failed"
+    FAILED=$(( FAILED + 1 ))
+fi
 
 # 4. Target errors (exit 1)
 assert_json_expr 1 "d['success'] is False and d['code']==1" "Nonexistent app on raise" "$BIN" raise "NO_SUCH_APP_XYZ_999" -j

@@ -12,6 +12,7 @@ Owns per-window and per-application focus, visibility, lifecycle, and geometry �
 | --- | --- | --- |
 | `running` | `apps`, `ps` | List running GUI apps (`pid`, `name`, `bundle_id`, `frontmost`, `hidden`, `window_count`, `onscreen_window_count`) |
 | `list` | `ls`, `windows` | List windows with `wid`, `pid`, `app`, `bundle_id`, `title`, `bounds`, `onscreen`, `minimized`, `fullscreen`, display |
+| `tree` | — | Bounded, pager-friendly visual or JSON tree of apps/displays and their windows (`-L/--depth`, `-n/--limit`, `--max-nodes`, `--group app\|display`, `--ascii`, `-q`) |
 | `front` | `current`, `focused` | Show the currently frontmost application and focused window |
 | `raise <app\|wid>` | `activate` | Bring an app or window to front (`NSRunningApplication.activate` + `AXRaise`), unminimizing by default |
 | `focus <window>` | — | Focus a specific window (`wid`, `front`, or app name) via Accessibility (`AXMain` + `AXFocused` + `AXRaise`) |
@@ -50,6 +51,7 @@ Shared across `window-tool` and `spaces-tool`:
 
 - **`running`**: `--all` (include accessory/menu-bar apps), `--hidden`, `-a, --app <filter>`
 - **`list`**: `-a, --app <filter>`, `--title <substr>`, `-d, --display <target>`, `--onscreen`, `--minimized`, `--all-windows`
+- **`tree`**: `[app-pattern]`, `-a, --app <filter>`, `--title <substr>`, `-d, --display <target>`, `--group <app|display>`, `-L, --depth <n>`, `-n, --limit <n>`, `--max-nodes <n>`, `--onscreen`, `--minimized`, `--all-apps`, `--all-windows`, `--ascii`, `--regex`
 - **`raise`**: `--title <substr>`, `--no-unminimize`, `-t, --timeout <sec>` (default `3.0`), `-n, --dry-run`
 - **`focus`**: `--title <substr>`, `-t, --timeout <sec>`, `-n, --dry-run`
 - **`minimize`**: `--title <substr>`, `-t, --timeout <sec>`, `-n, --dry-run`
@@ -81,6 +83,7 @@ Shared across `window-tool` and `spaces-tool`:
 | --- | --- |
 | `running` | `{"frontmost_app":"Terminal","count":8,"apps":[{"pid":1234,"name":"Terminal","bundle_id":"com.apple.Terminal","frontmost":true,"hidden":false,"activation_policy":"regular","window_count":2,"onscreen_window_count":2}]}` |
 | `list` | `{"count":12,"windows":[{"wid":105127,"pid":54972,"app":"Safari","bundle_id":"com.apple.Safari","title":"...","onscreen":true,"minimized":false,"fullscreen":false,"frontmost_app":true,"display_index":0,"display_uuid":"...","bounds":{"x":0,"y":38,"width":960,"height":1042}}]}` |
+| `tree` | `{"success":true,"tool":"window-tool","depth":2,"limit":25,"max_nodes":500,"group":"app","node_count":12,"truncated":false,"root":{"kind":"root","name":"windows","meta":{...},"children":[{"kind":"app","name":"Safari","meta":{...},"children":[{"kind":"window","name":"[105127] ...","meta":{...}}]}]}}` |
 | `front` | `{"app":App\|null,"window":Window\|null}` |
 | `raise` | `{"success":true,"changed":true,"dry_run":false,"app":"Spotify","pid":4210,"bundle_id":"com.spotify.client","ax_raised":true,"window":Window\|null,"ms":38}` |
 | `focus` | `{"success":true,"changed":true,"dry_run":false,"window":Window,"ms":42}` |

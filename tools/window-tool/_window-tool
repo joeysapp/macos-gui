@@ -113,6 +113,7 @@ _window-tool() {
     subcmds=(
         'running:List running GUI apps with PID, bundle ID, frontmost/hidden, and window count'
         'list:List windows with wid, app, title, bounds, and display'
+        'tree:Hierarchical visual/JSON tree of apps, displays, and windows'
         'front:Show frontmost application and focused window'
         'raise:Bring an application or window to front'
         'focus:Focus a specific window via Accessibility'
@@ -178,6 +179,23 @@ _window-tool() {
                         '--onscreen[Only currently onscreen windows]' \
                         '--minimized[Only minimized windows (requires Accessibility)]' \
                         '--all-windows[Include helper/non-layer-0 windows]' && ret=0
+                    ;;
+                tree)
+                    _arguments $global_opts \
+                        '(-a --app)'{-a,--app}'[Filter by app name/bundle ID (string, glob, or regex)]:app:_window-tool_apps' \
+                        '--title[Filter by window title (string, glob, or regex)]:pattern:' \
+                        '(-d --display)'{-d,--display}'[Filter by display]:display:_window-tool_displays' \
+                        '--group[Group hierarchy by app or display]:mode:(app display)' \
+                        '(-L --depth)'{-L,--depth}'[Max tree depth (0 = unlimited)]:depth:(1 2 3 4 0)' \
+                        '(-n --limit)'{-n,--limit}'[Max children per node (0 = unlimited)]:limit:(10 25 50 0)' \
+                        '--max-nodes[Total node budget cap (0 = unlimited)]:max:(100 500 2000 0)' \
+                        '--onscreen[Only currently onscreen windows]' \
+                        '--minimized[Only minimized windows (requires Accessibility)]' \
+                        '--all-apps[Include running GUI apps with 0 windows]' \
+                        '--all-windows[Include helper/non-layer-0 windows]' \
+                        '--ascii[Use plain ASCII tree connectors]' \
+                        '--regex[Treat pattern filters as regular expressions]' \
+                        '1::app filter:_window-tool_apps' && ret=0
                     ;;
                 front|current|focused)
                     _arguments $global_opts && ret=0

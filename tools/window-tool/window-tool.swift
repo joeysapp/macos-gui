@@ -1542,6 +1542,414 @@ func cmdFront(_ args: [String]) {
     }
 }
 
+// MARK: - Subcommand: Tree (Shared Suite Tree Contract)
+
+final class WinTreeNode {
+    let kind: String          // "root", "display", "app", "window", "attr"
+    let name: String
+    var value: JSON? = nil
+    var meta: [(String, JSON)] = []
+    var children: [WinTreeNode]? = nil
+    var truncated: Bool = false
+    var omitted: Int = 0
+    var humanLabel: String = ""
+
+    init(kind: String, name: String, humanLabel: String = "") {
+        self.kind = kind
+        self.name = name
+        self.humanLabel = humanLabel.isEmpty ? name : humanLabel
+    }
+
+    var anyTruncated: Bool {
+        if truncated { return true }
+        return children?.contains(where: { $0.anyTruncated }) ?? false
+    }
+
+    var json: JSON {
+        var fields: [(String, JSON)] = [
+            ("kind", .str(kind)),
+            ("name", .str(name))
+        ]
+        if let v = value { fields.append(("value", v)) }
+        if !meta.isEmpty { fields.append(("meta", .obj(meta))) }
+        if truncated {
+            fields.append(("truncated", .bool(true)))
+            fields.append(("omitted", .int(omitted)))
+        }
+        if let ch = children {
+            fields.append(("children", .arr(ch.map(\.json))))
+        }
+        return .obj(fields)
+    }
+}
+
+final class WinTreeBudget {
+    let maxDepth: Int
+    let limit: Int
+    let maxNodes: Int
+    var nodeCount: Int = 1 // includes root
+    var hitMaxNodes: Bool = false
+
+    init(maxDepth: Int, limit: Int, maxNodes: Int) {
+        self.maxDepth = maxDepth
+        self.limit = limit
+        self.maxNodes = maxNodes
+    }
+
+    func canExpand(atDepth depth: Int) -> Bool {
+        maxDepth == 0 || depth < maxDepth
+    }
+
+    func takeSlot() -> Bool {
+        if maxNodes > 0 && nodeCount >= maxNodes {
+            hitMaxNodes = true
+            return false
+        }
+        nodeCount += 1
+        return true
+    }
+}
+
+func cmdTree(_ args: [String]) {
+    helpTopic = "tree"
+    var appFilter: String? = nil
+    var titleFilter: String? = nil
+    var displayQuery: String? = nil
+    var onscreenOnly = false
+    var minimizedOnly = false
+    var allApps = false
+    var allWindows = false
+    var forceRegex = false
+    var ascii = false
+    var groupMode = "app"
+    var explicitDepth: Int? = nil
+    var limit = 25
+    var maxNodes = 500
+
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "-a", "--app":
+            i += 1
+            guard i < args.count else { fail("--app requires a value", code: ExitCode.usage) }
+            appFilter = args[i]
+        case "--title":
+            i += 1
+            guard i < args.count else { fail("--title requires a value", code: ExitCode.usage) }
+            titleFilter = args[i]
+        case "-d", "--display":
+            i += 1
+            guard i < args.count else { fail("--display requires a value", code: ExitCode.usage) }
+            displayQuery = args[i]
+        case "-L", "--depth":
+            i += 1
+            guard i < args.count, let n = Int(args[i]), n >= 0 else {
+                fail("--depth requires a whole number >= 0", code: ExitCode.usage)
+            }
+            explicitDepth = n
+        case "-n", "--limit":
+            i += 1
+            guard i < args.count, let n = Int(args[i]), n >= 0 else {
+                fail("--limit requires a whole number >= 0", code: ExitCode.usage)
+            }
+            limit = n
+        case "--max-nodes":
+            i += 1
+            guard i < args.count, let n = Int(args[i]), n >= 0 else {
+                fail("--max-nodes requires a whole number >= 0", code: ExitCode.usage)
+            }
+            maxNodes = n
+        case "--group":
+            i += 1
+            guard i < args.count else { fail("--group requires 'app' or 'display'", code: ExitCode.usage) }
+            let g = args[i].lowercased()
+            guard g == "app" || g == "display" else {
+                fail("invalid --group '\(args[i])' (expected app|display)", code: ExitCode.usage)
+            }
+            groupMode = g
+        case "--onscreen":
+            onscreenOnly = true
+        case "--minimized":
+            minimizedOnly = true
+        case "--all-apps":
+            allApps = true
+        case "--all-windows":
+            allWindows = true
+        case "--ascii":
+            ascii = true
+        case "--regex":
+            forceRegex = true
+        default:
+            if a.hasPrefix("-") { fail("unknown option '\(a)'", code: ExitCode.usage) }
+            if appFilter == nil {
+                appFilter = a
+            } else {
+                fail("unexpected argument '\(a)'", code: ExitCode.usage)
+            }
+        }
+        i += 1
+    }
+
+    let maxDepth = explicitDepth ?? (groupMode == "display" ? 3 : 2)
+    var (wins, displays) = collectWindows(includeAll: allWindows)
+    var apps = collectRunningApps(includeAll: false)
+
+    if let dq = displayQuery {
+        let d = resolveDisplay(dq, in: displays)
+        displays = displays.filter { $0.uuid == d.uuid }
+        wins = wins.filter { $0.displayUUID == d.uuid }
+    }
+    if let af = appFilter {
+        wins = filterWindowsByApp(af, in: wins, forceRegex: forceRegex)
+        if !forceRegex && isCurrentAppKeyword(af) {
+            apps = apps.filter(\.frontmost)
+        } else {
+            let am = StringMatcher.compile(af, forceRegex: forceRegex, stripAppSuffix: true)
+            apps = apps.filter { am.matches($0.name) || ($0.bundleId.map { am.matches($0) } ?? false) }
+        }
+    }
+    if let tf = titleFilter {
+        let tm = StringMatcher.compile(tf, forceRegex: forceRegex)
+        wins = wins.filter { tm.matches($0.title) }
+    }
+    if onscreenOnly {
+        wins = wins.filter(\.onscreen)
+    }
+    if minimizedOnly {
+        if !axTrusted() {
+            fail("Accessibility permission required for --minimized filtering. Grant access in System Settings > Privacy & Security > Accessibility.", code: ExitCode.failed)
+        }
+        wins = wins.filter { $0.minimized == true }
+    }
+
+    let appByPid: [Int32: AppEntry] = Dictionary(uniqueKeysWithValues: apps.map { ($0.pid, $0) })
+    let budget = WinTreeBudget(maxDepth: maxDepth, limit: limit, maxNodes: maxNodes)
+
+    func makeWindowNode(_ w: WindowEntry, atDepth depth: Int) -> WinTreeNode {
+        let titlePart = w.title.isEmpty ? "(untitled)" : w.title
+        var tags: [String] = []
+        if w.onscreen { tags.append("onscreen") }
+        if w.minimized == true { tags.append("minimized") }
+        if w.fullscreen == true { tags.append("fullscreen") }
+        let tagStr = tags.isEmpty ? "" : "  [\(tags.joined(separator: ", "))]"
+        let label = "[\(w.wid)] \(titlePart)  \(paint(w.bounds.shortDesc, "2"))  D\(w.displayIndex)\(tagStr)"
+        let node = WinTreeNode(kind: "window", name: "[\(w.wid)] \(titlePart)", humanLabel: label)
+        node.meta = [
+            ("wid", .int(Int(w.wid))),
+            ("pid", .int(Int(w.pid))),
+            ("app", .str(w.app)),
+            ("title", .str(w.title)),
+            ("onscreen", .bool(w.onscreen)),
+            ("minimized", w.minimized.map { .bool($0) } ?? .null),
+            ("fullscreen", w.fullscreen.map { .bool($0) } ?? .null),
+            ("display_index", .int(w.displayIndex)),
+            ("display_uuid", .str(w.displayUUID)),
+            ("bounds", w.bounds.json)
+        ]
+
+        if budget.canExpand(atDepth: depth) {
+            let stateStr = tags.isEmpty ? "offscreen" : tags.joined(separator: ", ")
+            let attrs: [(String, JSON, String)] = [
+                ("bounds", w.bounds.json, "bounds = \(w.bounds.shortDesc)"),
+                ("display", .str("D\(w.displayIndex) (\(w.displayUUID))"), "display = D\(w.displayIndex)"),
+                ("state", .str(stateStr), "state = \(stateStr)")
+            ]
+            var kids: [WinTreeNode] = []
+            let cap = budget.limit > 0 ? min(budget.limit, attrs.count) : attrs.count
+            for (k, v, h) in attrs.prefix(cap) {
+                guard budget.takeSlot() else { break }
+                let an = WinTreeNode(kind: "attr", name: k, humanLabel: h)
+                an.value = v
+                kids.append(an)
+            }
+            node.children = kids
+            if kids.count < attrs.count {
+                node.truncated = true
+                node.omitted = attrs.count - kids.count
+            }
+        }
+        return node
+    }
+
+    func makeAppNode(pid: Int32, name: String, appInfo: AppEntry?, appWins: [WindowEntry], atDepth depth: Int) -> WinTreeNode {
+        let front = appInfo?.frontmost ?? (appWins.first?.isFrontmostApp ?? false)
+        let hidden = appInfo?.hidden ?? false
+        let bid = appInfo?.bundleId ?? appWins.first?.bundleId
+        var badges: [String] = ["pid \(pid)", "\(appWins.count) win\(appWins.count == 1 ? "" : "s")"]
+        if front { badges.append("front") }
+        if hidden { badges.append("hidden") }
+        let label = "\(front ? paint(name, "32;1") : name)  (\(badges.joined(separator: ", ")))"
+        let node = WinTreeNode(kind: "app", name: name, humanLabel: label)
+        node.meta = [
+            ("pid", .int(Int(pid))),
+            ("bundle_id", bid.map { .str($0) } ?? .null),
+            ("frontmost", .bool(front)),
+            ("hidden", .bool(hidden)),
+            ("window_count", .int(appWins.count))
+        ]
+        if budget.canExpand(atDepth: depth) && !appWins.isEmpty {
+            var kids: [WinTreeNode] = []
+            let cap = budget.limit > 0 ? min(budget.limit, appWins.count) : appWins.count
+            for w in appWins.prefix(cap) {
+                guard budget.takeSlot() else { break }
+                kids.append(makeWindowNode(w, atDepth: depth + 1))
+            }
+            node.children = kids
+            if kids.count < appWins.count {
+                node.truncated = true
+                node.omitted = appWins.count - kids.count
+            }
+        }
+        return node
+    }
+
+    func groupWindowsByApp(_ subset: [WindowEntry], includeEmptyApps: Bool) -> [(Int32, String, AppEntry?, [WindowEntry])] {
+        var winsByPid: [Int32: [WindowEntry]] = [:]
+        for w in subset { winsByPid[w.pid, default: []].append(w) }
+
+        var pids = Set(winsByPid.keys)
+        if includeEmptyApps {
+            for a in apps { pids.insert(a.pid) }
+        }
+        var groups: [(Int32, String, AppEntry?, [WindowEntry])] = pids.map { pid in
+            let info = appByPid[pid]
+            let wList = winsByPid[pid] ?? []
+            let name = info?.name ?? wList.first?.app ?? "pid:\(pid)"
+            return (pid, name, info, wList)
+        }
+        groups.sort { a, b in
+            let af = a.2?.frontmost ?? false
+            let bf = b.2?.frontmost ?? false
+            if af != bf { return af }
+            return a.1.localizedCaseInsensitiveCompare(b.1) == .orderedAscending
+        }
+        return groups
+    }
+
+    let appGroupsAll = groupWindowsByApp(wins, includeEmptyApps: allApps)
+    let root = WinTreeNode(
+        kind: "root",
+        name: "windows",
+        humanLabel: "windows  [\(appGroupsAll.count) app\(appGroupsAll.count == 1 ? "" : "s"), \(wins.count) window\(wins.count == 1 ? "" : "s")]"
+    )
+    root.meta = [
+        ("app_count", .int(appGroupsAll.count)),
+        ("window_count", .int(wins.count)),
+        ("display_count", .int(displays.count)),
+        ("group", .str(groupMode))
+    ]
+
+    if budget.canExpand(atDepth: 0) {
+        if groupMode == "display" {
+            var dispKids: [WinTreeNode] = []
+            let dCap = budget.limit > 0 ? min(budget.limit, displays.count) : displays.count
+            for d in displays.prefix(dCap) {
+                guard budget.takeSlot() else { break }
+                let dWins = wins.filter { $0.displayUUID == d.uuid }
+                let mainTag = d.isMain ? ", main" : ""
+                let dLabel = "D\(d.index) \(d.name)  (\(Int(round(d.frame.width)))x\(Int(round(d.frame.height)))\(mainTag), \(dWins.count) win\(dWins.count == 1 ? "" : "s"))"
+                let dNode = WinTreeNode(kind: "display", name: "D\(d.index) \(d.name)", humanLabel: dLabel)
+                dNode.meta = [
+                    ("index", .int(d.index)),
+                    ("uuid", .str(d.uuid)),
+                    ("main", .bool(d.isMain)),
+                    ("window_count", .int(dWins.count))
+                ]
+                if budget.canExpand(atDepth: 1) {
+                    let subApps = groupWindowsByApp(dWins, includeEmptyApps: false)
+                    var appKids: [WinTreeNode] = []
+                    let aCap = budget.limit > 0 ? min(budget.limit, subApps.count) : subApps.count
+                    for (pid, name, info, wList) in subApps.prefix(aCap) {
+                        guard budget.takeSlot() else { break }
+                        appKids.append(makeAppNode(pid: pid, name: name, appInfo: info, appWins: wList, atDepth: 2))
+                    }
+                    dNode.children = appKids
+                    if appKids.count < subApps.count {
+                        dNode.truncated = true
+                        dNode.omitted = subApps.count - appKids.count
+                    }
+                }
+                dispKids.append(dNode)
+            }
+            root.children = dispKids
+            if dispKids.count < displays.count {
+                root.truncated = true
+                root.omitted = displays.count - dispKids.count
+            }
+        } else {
+            var appKids: [WinTreeNode] = []
+            let aCap = budget.limit > 0 ? min(budget.limit, appGroupsAll.count) : appGroupsAll.count
+            for (pid, name, info, wList) in appGroupsAll.prefix(aCap) {
+                guard budget.takeSlot() else { break }
+                appKids.append(makeAppNode(pid: pid, name: name, appInfo: info, appWins: wList, atDepth: 1))
+            }
+            root.children = appKids
+            if appKids.count < appGroupsAll.count {
+                root.truncated = true
+                root.omitted = appGroupsAll.count - appKids.count
+            }
+        }
+    }
+
+    if jsonMode {
+        emit(.obj([
+            ("success", .bool(true)),
+            ("tool", .str(TOOL_NAME)),
+            ("depth", .int(maxDepth)),
+            ("limit", .int(limit)),
+            ("max_nodes", .int(maxNodes)),
+            ("group", .str(groupMode)),
+            ("node_count", .int(budget.nodeCount)),
+            ("truncated", .bool(root.anyTruncated || budget.hitMaxNodes)),
+            ("root", root.json)
+        ]))
+        return
+    }
+
+    if quietMode {
+        func walkQuiet(_ node: WinTreeNode, prefix: [String]) {
+            let kids = node.children ?? []
+            if node.kind == "root" {
+                for c in kids { walkQuiet(c, prefix: []) }
+                return
+            }
+            let next = prefix + [node.name]
+            if node.kind == "window" || kids.isEmpty {
+                print(next.joined(separator: "/"))
+            } else {
+                for c in kids { walkQuiet(c, prefix: next) }
+            }
+        }
+        walkQuiet(root, prefix: [])
+        return
+    }
+
+    let branch = ascii ? "|-- " : "├── "
+    let lastBranch = ascii ? "`-- " : "└── "
+    let pipe = ascii ? "|   " : "│   "
+    let space = "    "
+    let ellipsis = ascii ? "..." : "…"
+
+    say(root.humanLabel)
+    func walkHuman(_ node: WinTreeNode, prefix: String) {
+        let kids = node.children ?? []
+        let hasMore = node.truncated && node.omitted > 0
+        let total = kids.count + (hasMore ? 1 : 0)
+        for (idx, child) in kids.enumerated() {
+            let isLast = (idx == total - 1)
+            say("\(prefix)\(isLast ? lastBranch : branch)\(child.humanLabel)")
+            if !(child.children ?? []).isEmpty || (child.truncated && child.omitted > 0) {
+                walkHuman(child, prefix: prefix + (isLast ? space : pipe))
+            }
+        }
+        if hasMore {
+            say("\(prefix)\(lastBranch)\(ellipsis) (+\(node.omitted) more)")
+        }
+    }
+    walkHuman(root, prefix: "")
+}
+
 // MARK: - Subcommands: Raise & Focus
 
 func cmdRaise(_ args: [String]) {
@@ -3961,6 +4369,7 @@ Usage:
 Commands:
   running      List running GUI apps with PID, bundle ID, hidden/frontmost, and window count (aliases: apps, ps)
   list         List windows with wid, app, title, bounds, and display (aliases: ls, windows)
+  tree         Hierarchical visual/JSON tree of apps, displays, and windows (-L, --limit, --group)
   front        Show the frontmost application and focused window (aliases: current, focused)
   raise        Bring an application or window to front (alias: activate)
   focus        Focus a specific window via Accessibility
@@ -4032,6 +4441,30 @@ Examples:
   \(TOOL_NAME) running
   \(TOOL_NAME) running --hidden -j
   \(TOOL_NAME) running -a Safari -j
+""")
+    case "tree":
+        print("""
+Usage: \(TOOL_NAME) tree [app-pattern] [options]
+
+Render a bounded, pager-friendly visual or JSON tree of running apps and their windows
+(or displays -> apps -> windows with --group display).
+
+Options:
+  -a, --app <pattern>   Filter apps/windows (supports current, globs, /regex/)
+  --title <pattern>     Filter windows by title (globs, /regex/)
+  -d, --display <q>     Filter by display index, name, or UUID
+  --group <app|display> Group by app (default) or display
+  -L, --depth <n>       Max tree depth (0 = unlimited; default: 2 app / 3 display)
+  -n, --limit <n>       Max children per node (default: 25, 0 = unlimited)
+  --max-nodes <n>       Total node budget cap (default: 500, 0 = unlimited)
+  --onscreen            Only onscreen windows
+  --minimized           Only minimized windows (requires Accessibility)
+  --all-apps            Include running GUI apps with 0 windows
+  --all-windows         Include offscreen/system utility windows
+  --ascii               Use plain ASCII connectors instead of UTF-8 box drawing
+  --regex               Treat pattern filters as regular expressions
+  -q, --quiet           Flat path lines (App/[wid] Title) for grep/fzf/awk
+  -j, --json            Uniform recursive JSON tree schema
 """)
     case "list", "ls", "windows":
         print("""
@@ -4468,6 +4901,8 @@ func main() {
         cmdRunning(rest)
     case "list", "ls", "windows":
         cmdList(rest)
+    case "tree":
+        cmdTree(rest)
     case "front", "current", "focused":
         cmdFront(rest)
     case "raise", "activate":
